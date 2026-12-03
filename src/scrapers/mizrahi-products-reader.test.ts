@@ -253,6 +253,10 @@ describe('the mortgage is unavailable, with its reason', () => {
   test('mortgage-frame-hidden: the frame itself, or anything around it, is out of sight', async () => {
     expect(await mortgageReason({ frame: 'style="visibility:hidden"' })).toBe('mortgage-frame-hidden');
     expect(await mortgageReason({ frame: 'style="opacity:0"' })).toBe('mortgage-frame-hidden');
+    // A frame with no height, or no width, is on the page and shows nothing.
+    expect(await mortgageReason({ frame: 'style="height:0;border:0"' })).toBe('mortgage-frame-hidden');
+    expect(await mortgageReason({ frame: 'style="width:0;border:0"' })).toBe('mortgage-frame-hidden');
+    expect(await depositsReason({ frame: 'style="height:0;border:0"' })).toBe('deposits-frame-hidden');
     // The frame not displayed, and the frame inside an element that is not displayed.
     for (const menu of [`${MENU}<style>iframe { display: none }</style>`, `${MENU}<div style="display:none">`]) {
       const result = await read({ menu });
@@ -435,6 +439,40 @@ describe('the page itself fails', () => {
     const started = Date.now();
     expect(await reasons(page)).toEqual(['frames-unreadable', 'frames-unreadable']);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+  test('a frame whose place in the page cannot be learned costs the wait and no more', async () => {
+    const never = () => new Promise<never>(() => undefined);
+    const main = { parentFrame: () => null };
+    const missing = (isDeposit: boolean) => ({
+      reason: isDeposit ? 'deposits-component-missing' : 'mortgage-component-missing',
+    });
+    // A frame inside the page: its place is asked of the page around it, in three calls.
+    const framed = (frameElement: () => Promise<unknown>) => ({
+      parentFrame: () => main,
+      frameElement,
+      evaluate: (_: unknown, isDeposit: boolean) => Promise.resolve(missing(isDeposit)),
+    });
+    const seen = { visible: true, holds: false };
+    const element = (parts: { evaluate?: () => Promise<unknown>; dispose?: () => Promise<void> }) => ({
+      evaluate: parts.evaluate ?? (() => Promise.resolve(seen)),
+      dispose: parts.dispose ?? (() => Promise.resolve()),
+    });
+    const cases: Array<[() => Promise<unknown>, string[]]> = [
+      // The frame's element never comes, or never says whether it is in sight: the frame is left out.
+      [never, ['frames-unreadable', 'frames-unreadable']],
+      [() => Promise.resolve(element({ evaluate: never })), ['frames-unreadable', 'frames-unreadable']],
+      // The element is never let go of: the frame was seen, and is read.
+      [
+        () => Promise.resolve(element({ dispose: never })),
+        ['mortgage-component-missing', 'deposits-component-missing'],
+      ],
+    ];
+    for (const [frameElement, expected] of cases) {
+      const page = { ...stub({}), frames: () => [framed(frameElement)] } as unknown as Page;
+      const started = Date.now();
+      expect(await reasons(page)).toEqual(expected);
+      expect(Date.now() - started).toBeLessThan(2000);
+    }
   });
   test('the loans are read last, after the mortgage and the deposits', async () => {
     const calls: string[] = [];
