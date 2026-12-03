@@ -16,7 +16,7 @@ import {
   clickMizrahiScheduleLink,
   parseMizrahiAgorot,
 } from './mizrahi-loans';
-import { type MizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
+import { type MizrahiLoansOptions, mizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
 
 // The navigation, against a synthetic copy of the portal's frames that the test
 // serves itself. The browser cannot reach any host and every value is invented.
@@ -701,6 +701,46 @@ describe('the time budget holds', () => {
     );
     expect(schedules(result)).toEqual(['schedule-click-failed', 'budget-exhausted']);
     expect(Date.now() - started).toBeLessThan(3500);
+  });
+  test('a time that is not a positive finite number is replaced by its default', async () => {
+    const defaults = mizrahiLoansOptions();
+    expect(defaults).toEqual({
+      origin: 'https://mto.mizrahi-tefahot.co.il',
+      budgetMs: 60000,
+      stepMs: 15000,
+      pollMs: 200,
+      settleMs: 3000,
+      backstopMs: 5000,
+      scanMs: 1000,
+    });
+    const junk = { budgetMs: NaN, stepMs: undefined, pollMs: 0, settleMs: -1, backstopMs: Infinity, origin: '' };
+    expect(mizrahiLoansOptions({ ...junk, scanMs: '5' as unknown as number })).toEqual(defaults);
+    expect(mizrahiLoansOptions(timing)).toEqual({ ...defaults, ...timing });
+    // The read itself: no budget that ends at once, no step that never ends.
+    await open();
+    const started = Date.now();
+    const result = await read({ budgetMs: NaN, stepMs: NaN, backstopMs: undefined });
+    expect(schedules(result)).toEqual(['reported', 'reported']);
+    await page.close();
+    await open({ top: () => ({ status: 404, body: 'not found' }) });
+    expect(await read({ budgetMs: undefined, stepMs: NaN })).toEqual(unavailable('loans-navigation-rejected'));
+    expect(Date.now() - started).toBeLessThan(4000);
+  });
+  test('nothing goes on looking at the page behind a result the backstop handed over', async () => {
+    // The loans document never comes, so the reader would look for it until its time is up.
+    await open({ middle: () => '<!doctype html><title></title>' });
+    let looks = 0;
+    const counted = seamed({
+      frames: () => {
+        looks += 1;
+      },
+    });
+    // One poll sleeps past the budget and the backstop, then would look again.
+    const result = await readMizrahiLoans(counted, { ...timing, budgetMs: 150, pollMs: 500, backstopMs: 100 });
+    expect(result).toEqual(unavailable('budget-exhausted'));
+    const atReturn = looks;
+    await new Promise(resolve => setTimeout(resolve, 1200));
+    expect(looks).toBe(atReturn);
   });
   test('the backstop returns what there is when something sleeps through the budget', async () => {
     await open();

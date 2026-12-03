@@ -57,14 +57,42 @@ const DEFAULTS: MizrahiLoansOptions = {
   backstopMs: 5000,
   scanMs: 1000,
 };
+// Every time is a positive finite number of milliseconds. Anything else, a
+// missing value, zero or NaN included, would end the read at once or never, so
+// it is replaced by the default.
+export function mizrahiLoansOptions(overrides: Partial<MizrahiLoansOptions> = {}): MizrahiLoansOptions {
+  const time = (key: Exclude<keyof MizrahiLoansOptions, 'origin'>): number => {
+    const value: unknown = overrides[key];
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : DEFAULTS[key];
+  };
+  return {
+    origin: typeof overrides.origin === 'string' && overrides.origin ? overrides.origin : DEFAULTS.origin,
+    budgetMs: time('budgetMs'),
+    stepMs: time('stepMs'),
+    pollMs: time('pollMs'),
+    settleMs: time('settleMs'),
+    backstopMs: time('backstopMs'),
+    scanMs: time('scanMs'),
+  };
+}
 
 interface Run {
   page: Page;
   options: MizrahiLoansOptions;
   deadline: number;
+  // Rejects when the reader has returned. Every wait of the read ends with
+  // it, so nothing goes on polling a page behind a result already handed over.
+  halted: Promise<never>;
 }
 const left = (run: Run) => run.deadline - Date.now();
-const pause = (run: Run) => new Promise<void>(resolve => setTimeout(resolve, Math.max(1, run.options.pollMs)));
+const pause = (run: Run) =>
+  new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, run.options.pollMs);
+    run.halted.catch((error: unknown) => {
+      clearTimeout(timer);
+      reject(error instanceof Error ? error : new Error('halted'));
+    });
+  });
 // Rejects when the work has not settled in time. The work itself is not stopped.
 export function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -81,13 +109,20 @@ export function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
     );
   });
 }
+// Ends with the work, or with the reader's return, whichever comes first.
+const unlessHalted = <T>(run: Run, work: Promise<T>): Promise<T> =>
+  new Promise<T>((resolve, reject) => {
+    work.then(resolve, reject);
+    run.halted.catch(reject);
+  });
 // No call into the page may outlive the budget. A frame that went away throws
 // at the call itself, before there is a promise, which is a failed call too.
-const call = <T>(run: Run, work: () => Promise<T>) => bounded(Promise.resolve().then(work), Math.min(5000, left(run)));
+const call = <T>(run: Run, work: () => Promise<T>) =>
+  unlessHalted(run, bounded(Promise.resolve().then(work), Math.min(5000, left(run))));
 // A look into a frame. A frame that is still loading may not answer for as long
 // as it loads, so a look gives up early and is simply taken again.
 const look = <T>(run: Run, work: () => Promise<T>) =>
-  bounded(Promise.resolve().then(work), Math.min(run.options.scanMs, left(run)));
+  unlessHalted(run, bounded(Promise.resolve().then(work), Math.min(run.options.scanMs, left(run))));
 // One look into every frame of the page, all at once. A frame that fails or
 // does not answer in time is left out of this look: an unrelated frame that
 // never loads must not hold up the frames that have.
@@ -431,16 +466,21 @@ export async function readMizrahiLoans(
   page: Page,
   overrides: Partial<MizrahiLoansOptions> = {},
 ): Promise<MizrahiLoans> {
-  const options = { ...DEFAULTS, ...overrides };
+  const options = mizrahiLoansOptions(overrides);
   const state: State = { closed: false, result: unavailableLoans('budget-exhausted') };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let halt: () => void = () => undefined;
+  const halted = new Promise<never>((_, reject) => {
+    halt = () => reject(new Error('halted'));
+  });
+  halted.catch(() => undefined);
   try {
     // The backstop: should a call into the page hang past every bound, what
     // was read by then is returned and the rest stays 'budget-exhausted'.
     const backstop = new Promise<void>(resolve => {
       timer = setTimeout(resolve, options.budgetMs + options.backstopMs);
     });
-    const work = collect({ page, options, deadline: Date.now() + options.budgetMs }, state).catch(() => {
+    const work = collect({ page, options, deadline: Date.now() + options.budgetMs, halted }, state).catch(() => {
       if (!state.closed && state.result.status !== 'reported') state.result = unavailableLoans('read-failed');
     });
     await Promise.race([work, backstop]);
@@ -448,6 +488,7 @@ export async function readMizrahiLoans(
     if (state.result.status !== 'reported') state.result = unavailableLoans('read-failed');
   } finally {
     state.closed = true;
+    halt();
     if (timer) clearTimeout(timer);
   }
   if (state.result.status === 'unavailable') debug('loans unavailable: %s', state.result.reason);
