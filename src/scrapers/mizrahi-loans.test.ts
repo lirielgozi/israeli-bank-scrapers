@@ -496,6 +496,32 @@ describe('schedule document', () => {
     ];
     expect(await scheduleReason({ rows: level.map(f.paymentCells), totals: ownTotals(level) })).toBe('reported');
   });
+  test('schedule-row-after-zero-balance: once nothing is left to pay, a further payment is a misread column', async () => {
+    const [one, two, three] = f.SCHEDULE_B;
+    const cells = (rows: f.FixturePayment[]) => ({ rows: rows.map(f.paymentCells) });
+    expect(await scheduleReason(cells([one, { ...two, balance: '0.00' }, three]))).toBe(
+      'schedule-row-after-zero-balance',
+    );
+    expect(await scheduleReason(cells([{ ...one, balance: '0.00' }, { ...two, balance: '0.00' }, three]))).toBe(
+      'schedule-row-after-zero-balance',
+    );
+    // Across pages too: a first page that ends at zero is not followed by more payments.
+    const ended = f.SCHEDULE_A.slice(0, 50).map((p, i) => f.paymentCells(i < 49 ? p : { ...p, balance: '0.00' }));
+    expect(await scheduleReason({ ...pageOne, rows: ended }, pageTwo)).toBe('schedule-row-after-zero-balance');
+    // A balance that stays level above zero, and a bullet loan paid off in its last row, are fine.
+    const bullet = [
+      { ...one, principal: '0.00', total: '30.00', balance: '3,000.00' },
+      { ...two, principal: '0.00', total: '20.00', balance: '3,000.00' },
+      { ...three, principal: '3,000.00', total: '3,010.00', balance: '0.00' },
+    ];
+    expect(await scheduleReason({ ...cells(bullet), totals: ownTotals(bullet) })).toBe('reported');
+    const level = [
+      one,
+      { ...two, principal: '0.00', total: '20.00', balance: '2,000.00' },
+      { ...three, principal: '2,000.00', total: '2,010.00' },
+    ];
+    expect(await scheduleReason({ ...cells(level), totals: ownTotals(level) })).toBe('reported');
+  });
   test('the last page is known by its zero balance, not by its pager: a "next" still offered changes nothing', async () => {
     const last = await scheduleRaw(pageTwo);
     expect(last.nextControls).toBe(2);

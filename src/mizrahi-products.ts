@@ -90,6 +90,7 @@ export type MizrahiLoanScheduleReason =
   | 'schedule-row-amount-invalid'
   | 'schedule-row-sum-mismatch'
   | 'schedule-balance-increasing'
+  | 'schedule-row-after-zero-balance'
   | 'schedule-totals-invalid'
   | 'schedule-totals-changed'
   | 'schedule-last-balance-not-zero'

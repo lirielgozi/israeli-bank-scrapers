@@ -422,6 +422,9 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
       if (principal === null || interest === null || total === null || principalBalance === null)
         return fail('schedule-row-amount-invalid');
       if (principal + interest !== total) return fail('schedule-row-sum-mismatch');
+      // After a balance of zero nothing is left to pay: a further payment means the
+      // column was misread. A level balance above zero, as in a bullet loan, is fine.
+      if (lastBalance === 0) return fail('schedule-row-after-zero-balance');
       if (lastBalance !== null && principalBalance > lastBalance) return fail('schedule-balance-increasing');
       lastBalance = principalBalance;
       lastDate = date;
