@@ -1,5 +1,5 @@
 import { type Browser, type Page } from 'puppeteer';
-import { launchFixtureBrowser } from '../tests/fixture-browser';
+import { FIXTURE_ORIGIN, launchFixtureBrowser } from '../tests/fixture-browser';
 import fixture from './fixtures/mizrahi-products';
 import { readMizrahiProducts } from './mizrahi-products';
 
@@ -86,7 +86,7 @@ async function read(overrides: Partial<Portal> = {}) {
       }),
     );
   }, portal);
-  return readMizrahiProducts(page, { componentMs: 400 });
+  return readMizrahiProducts(page, { componentMs: 400, loans: { origin: FIXTURE_ORIGIN } });
 }
 const mortgageReason = async (overrides: Partial<Portal>) => {
   const result = await read(overrides);
@@ -102,7 +102,7 @@ const depositsReason = async (overrides: Partial<Portal>) => {
 describe('a successful read is what it was, with a null reason beside it', () => {
   test('six tracks and two cards from the frame the menu fills', async () => {
     const result = await read();
-    expect(Object.keys(result)).toEqual(['scope', 'mortgage', 'mortgageReason', 'deposits', 'depositsReason']);
+    expect(Object.keys(result)).toEqual(['scope', 'mortgage', 'mortgageReason', 'deposits', 'depositsReason', 'loans']);
     expect(result.scope).toBe('connection');
     expect(result.mortgageReason).toBeNull();
     expect(result.depositsReason).toBeNull();
@@ -144,6 +144,12 @@ describe('a successful read is what it was, with a null reason beside it', () =>
           maturityDate: '2029-06-05',
         },
       ],
+    });
+    // The loans read ran last and, off the bank's application, asked for nothing.
+    expect(result.loans).toEqual({
+      source: 'mizrahi-shekel-loans',
+      status: 'unavailable',
+      reason: 'loans-origin-unexpected',
     });
   });
   test('a hidden frame holding the same components does not disturb the visible one', async () => {
@@ -313,11 +319,13 @@ describe('the page itself fails', () => {
     return {
       $$: parts.links ?? (() => Promise.resolve([link])),
       frames: () => [],
+      url: () => 'about:blank',
     } as unknown as Page;
   };
   const reasons = async (page: Page) => {
-    const result = await readMizrahiProducts(page, { componentMs: 50 });
+    const result = await readMizrahiProducts(page, { componentMs: 50, loans: { origin: FIXTURE_ORIGIN } });
     expect([result.mortgage, result.deposits]).toEqual([null, null]);
+    expect(result.loans).toMatchObject({ status: 'unavailable', reason: 'loans-origin-unexpected' });
     return [result.mortgageReason, result.depositsReason];
   };
   test('menu-click-failed', async () => {

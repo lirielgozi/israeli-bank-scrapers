@@ -254,6 +254,21 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(result).toEqual(unavailable('budget-exhausted'));
     expect(Date.now() - started).toBeLessThan(5000);
   });
+  test('without options the only origin read is the bank application, and a stand-in page is never navigated', async () => {
+    const visited: string[] = [];
+    const at = (url: string) =>
+      ({ url: () => url, goto: (to: string) => visited.push(to), frames: () => [] }) as unknown as Page;
+    expect(await readMizrahiLoans(at('https://www.mizrahi-tefahot.co.il/login/index.html'))).toEqual(
+      unavailable('loans-origin-unexpected'),
+    );
+    expect(await readMizrahiLoans(at('https://mto.mizrahi-tefahot.co.il.example.invalid/OnlineApp/'))).toEqual(
+      unavailable('loans-origin-unexpected'),
+    );
+    expect(await readMizrahiLoans(at('https://mto.mizrahi-tefahot.co.il/OnlineApp/'), { budgetMs: 0 })).toEqual(
+      unavailable('budget-exhausted'),
+    );
+    expect(visited).toEqual([]);
+  });
   test('read-failed: an unexpected error never escapes', async () => {
     const broken = {
       url: () => {

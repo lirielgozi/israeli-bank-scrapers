@@ -8,6 +8,7 @@ import type {
   MizrahiMortgageReason,
   MizrahiProducts,
 } from '../mizrahi-products';
+import { type MizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
 
 // Reason codes only: no value read from the bank is ever logged.
 const debug = getDebug('mizrahi-products');
@@ -301,7 +302,7 @@ async function readComponent(
 // The options exist for the fixture tests: the scraper calls this with the page alone.
 export async function readMizrahiProducts(
   page: Page,
-  options: { componentMs?: number } = {},
+  options: { componentMs?: number; loans?: Partial<MizrahiLoansOptions> } = {},
 ): Promise<MizrahiProducts> {
   const failed = { value: null, reason: 'read-failed' as const };
   const waitMs = options.componentMs ?? 8000;
@@ -309,6 +310,8 @@ export async function readMizrahiProducts(
   const deposits = await readComponent(page, true, waitMs).catch(() => failed);
   if (mortgage.reason) debug('mortgage unavailable: %s', mortgage.reason);
   if (deposits.reason) debug('deposits unavailable: %s', deposits.reason);
+  // Last, and inside its own time budget: nothing in it can fail the reads above.
+  const loans = await readMizrahiLoans(page, options.loans);
   const isMortgage = mortgage.value?.source === 'mizrahi-mortgage-composition';
   const isDeposits = deposits.value?.source === 'mizrahi-deposit-cards';
   return {
@@ -317,5 +320,6 @@ export async function readMizrahiProducts(
     mortgageReason: isMortgage ? null : ((mortgage.reason ?? 'read-failed') as MizrahiMortgageReason),
     deposits: isDeposits ? (deposits.value as MizrahiDeposits) : null,
     depositsReason: isDeposits ? null : ((deposits.reason ?? 'read-failed') as MizrahiDepositsReason),
+    loans,
   };
 }

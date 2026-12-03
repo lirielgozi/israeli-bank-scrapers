@@ -187,4 +187,5 @@ export interface MizrahiProducts {
   mortgageReason: MizrahiMortgageReason | null;
   deposits: MizrahiDeposits | null;
   depositsReason: MizrahiDepositsReason | null;
+  loans: MizrahiLoans;
 }
