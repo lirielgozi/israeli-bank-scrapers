@@ -23,6 +23,41 @@ export interface MizrahiDeposits {
   }>;
 }
 
+// Why a component is unavailable. Stable kebab-case codes that never carry a
+// value read from the bank. A reason is null exactly when the component reported.
+export type MizrahiMenuReason = 'menu-link-missing' | 'menu-link-hidden' | 'menu-link-ambiguous' | 'menu-click-failed';
+export type MizrahiFrameReason = 'frames-unreadable' | 'two-frames-matched' | 'read-failed';
+export type MizrahiMortgageReason =
+  | MizrahiMenuReason
+  | MizrahiFrameReason
+  | 'mortgage-component-missing'
+  | 'mortgage-frame-hidden'
+  | 'mortgage-table-missing'
+  | 'mortgage-table-hidden'
+  | 'mortgage-headers-mismatch'
+  | 'mortgage-table-ambiguous'
+  | 'mortgage-header-missing'
+  | 'mortgage-header-hidden'
+  | 'mortgage-headers-ambiguous'
+  | 'mortgage-no-rows'
+  | 'mortgage-too-many-rows'
+  | 'mortgage-row-name-invalid'
+  | 'mortgage-row-balance-invalid';
+export type MizrahiDepositsReason =
+  | MizrahiMenuReason
+  | MizrahiFrameReason
+  | 'deposits-component-missing'
+  | 'deposits-frame-hidden'
+  | 'deposits-component-hidden'
+  | 'deposits-component-ambiguous'
+  | 'deposits-filter-missing'
+  | 'deposits-filter-ambiguous'
+  | 'deposits-filter-invalid'
+  | 'deposits-count-mismatch'
+  | 'deposits-no-cards'
+  | 'deposits-too-many-cards'
+  | 'deposits-amount-invalid';
+
 // Non-mortgage shekel loans, from the bank's own loans page and, per loan, its
 // repayment schedule. Every figure is the bank's own, exact or absent. Why a
 // list or a schedule is unavailable is a stable code that carries no value.
@@ -147,6 +182,9 @@ export type MizrahiLoans =
   | { source: 'mizrahi-shekel-loans'; status: 'unavailable'; reason: MizrahiLoansReason };
 export interface MizrahiProducts {
   scope: 'connection';
+  // Unchanged: the observation, or null when the component is unavailable.
   mortgage: MizrahiMortgage | null;
+  mortgageReason: MizrahiMortgageReason | null;
   deposits: MizrahiDeposits | null;
+  depositsReason: MizrahiDepositsReason | null;
 }
