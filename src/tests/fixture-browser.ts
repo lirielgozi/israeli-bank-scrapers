@@ -1,0 +1,73 @@
+import fs from 'fs';
+import puppeteer, { type Browser, type Page } from 'puppeteer';
+
+// A browser for synthetic local documents only. It cannot reach any host: name
+// resolution is switched off, and every request is answered from the test or
+// aborted. The origin below is under a top-level domain reserved to never exist.
+export const FIXTURE_ORIGIN = 'https://mizrahi-fixture.invalid';
+
+function executablePath(): string {
+  const candidates = [process.env.CHROMIUM_PATH];
+  try {
+    candidates.push(puppeteer.executablePath());
+  } catch {
+    /* no browser downloaded for this puppeteer */
+  }
+  candidates.push(
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  );
+  const found = candidates.find(candidate => !!candidate && fs.existsSync(candidate));
+  if (!found) throw new Error('No Chrome found for the fixture tests. Set CHROMIUM_PATH to a Chrome executable.');
+  return found;
+}
+
+export function launchFixtureBrowser(): Promise<Browser> {
+  return puppeteer.launch({
+    headless: true,
+    executablePath: executablePath(),
+    args: ['--disable-gpu', '--host-resolver-rules=MAP * ~NOTFOUND', ...(process.env.CI ? ['--no-sandbox'] : [])],
+  });
+}
+
+// A string is a page. HANG leaves the request unanswered. Null aborts it.
+export type FixtureResponse = string | { status: number; body?: string; location?: string } | null;
+export const HANG = { status: 0 };
+export interface FixtureSite {
+  // Requests answered so far, as "METHOD path?query".
+  requests: string[];
+}
+
+// Answers every request of the page from `route`. Anything `route` does not
+// know, and anything for another origin, is aborted before it leaves Chrome.
+export async function serveFixtures(
+  page: Page,
+  route: (url: URL, method: string) => FixtureResponse,
+): Promise<FixtureSite> {
+  const site: FixtureSite = { requests: [] };
+  await page.setRequestInterception(true);
+  page.on('request', request => {
+    const url = new URL(request.url());
+    const answer = url.origin === FIXTURE_ORIGIN ? route(url, request.method()) : null;
+    if (answer === null) {
+      void request.abort();
+      return;
+    }
+    site.requests.push(`${request.method()} ${url.pathname}${url.search}`);
+    if (answer === HANG) return;
+    if (typeof answer === 'string') {
+      void request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: answer });
+      return;
+    }
+    void request.respond({
+      status: answer.status,
+      contentType: 'text/html; charset=utf-8',
+      headers: answer.location ? { location: answer.location } : {},
+      body: answer.body ?? '',
+    });
+  });
+  return site;
+}
