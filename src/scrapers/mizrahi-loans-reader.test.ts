@@ -107,6 +107,22 @@ interface Seam {
   evaluate?: (fn: unknown, argument: unknown) => 'fail' | 'hang' | ((answer: unknown) => void) | undefined;
   frameElement?: () => void;
   frames?: () => void;
+  url?: () => void;
+  // Every listener the reader puts on the page or takes off it.
+  listen?: (action: 'on' | 'off', type: unknown, handler: unknown) => void;
+}
+// Runs with a clock that the body can push an hour ahead, past any deadline.
+async function withClock<T>(body: (jump: () => void) => Promise<T>): Promise<T> {
+  let late = 0;
+  const now = Date.now.bind(Date);
+  const clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + late);
+  try {
+    return await body(() => {
+      late = 3600000;
+    });
+  } finally {
+    clock.mockRestore();
+  }
 }
 function seamed(seam: Seam): Page {
   const through = <T extends object>(target: T, override: (key: string | symbol) => unknown): T =>
@@ -120,33 +136,43 @@ function seamed(seam: Seam): Page {
     });
   const real = page;
   return through(real, key =>
-    key === 'frames'
-      ? () => {
-          seam.frames?.();
-          return real.frames().map(frame =>
-            through(frame, inner => {
-              if (inner === 'frameElement')
-                return () => {
-                  seam.frameElement?.();
-                  return frame.frameElement();
-                };
-              if (inner !== 'evaluate') return null;
-              return (fn: never, argument: never) => {
-                const verdict = seam.evaluate?.(fn, argument);
-                if (verdict === 'fail') return Promise.reject(new Error('detached'));
-                if (verdict === 'hang') return new Promise(() => undefined);
-                const answered = frame.evaluate(fn, argument);
-                return verdict
-                  ? answered.then((answer: unknown) => {
-                      verdict(answer);
-                      return answer;
-                    })
-                  : answered;
-              };
-            }),
-          );
+    key === 'on' || key === 'off'
+      ? (type: never, handler: never) => {
+          seam.listen?.(key, type, handler);
+          return real[key](type, handler);
         }
-      : null,
+      : key === 'url'
+        ? () => {
+            seam.url?.();
+            return real.url();
+          }
+        : key === 'frames'
+          ? () => {
+              seam.frames?.();
+              return real.frames().map(frame =>
+                through(frame, inner => {
+                  if (inner === 'frameElement')
+                    return () => {
+                      seam.frameElement?.();
+                      return frame.frameElement();
+                    };
+                  if (inner !== 'evaluate') return null;
+                  return (fn: never, argument: never) => {
+                    const verdict = seam.evaluate?.(fn, argument);
+                    if (verdict === 'fail') return Promise.reject(new Error('detached'));
+                    if (verdict === 'hang') return new Promise(() => undefined);
+                    const answered = frame.evaluate(fn, argument);
+                    return verdict
+                      ? answered.then((answer: unknown) => {
+                          verdict(answer);
+                          return answer;
+                        })
+                      : answered;
+                  };
+                }),
+              );
+            }
+          : null,
   );
 }
 
@@ -289,6 +315,21 @@ describe('the loans list is unavailable, with its reason', () => {
     await open({ top: () => '<script>location.replace("/OnlineApp/elsewhere")</script>', other });
     expect(await reason()).toEqual(unavailable('loans-navigation-redirected'));
   });
+  test('loans-navigation-redirected: a page that leaves a while after it was answered is not waited for', async () => {
+    // The page never finishes loading around a frame that never answers, then goes elsewhere,
+    // to a page that never finishes loading either.
+    const elsewhere = '<!doctype html><title>else</title><iframe src="/slow-frame"></iframe>';
+    const leaving = `<!doctype html><title>portal</title><iframe src="/slow-frame"></iframe>
+<script>setTimeout(function () { location.replace('/OnlineApp/elsewhere'); }, 150);</script>`;
+    await open({
+      top: () => leaving,
+      other: path => (path === '/slow-frame' ? HANG : path === '/OnlineApp/elsewhere' ? elsewhere : null),
+    });
+    const started = Date.now();
+    expect(await reason({ stepMs: 4000 })).toEqual(unavailable('loans-navigation-redirected'));
+    // Not at the end of the step: as soon as the session has landed elsewhere.
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
   test('loans-frame-missing: the page loads without the loans document', async () => {
     await open({ middle: () => '<!doctype html><title></title><p>empty</p>' });
     expect(await reason()).toEqual(unavailable('loans-frame-missing'));
@@ -318,10 +359,12 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(await reason()).toEqual(unavailable('loans-title-mismatch'));
     expect(requestsFor(SCHEDULE_PATH)).toHaveLength(0);
   });
-  test('budget-exhausted: no time at all', async () => {
+  test('budget-exhausted: the time is up before anything was asked for, and nothing is requested', async () => {
     await open();
     const before = site.requests.length;
-    expect(await reason({ budgetMs: 0 })).toEqual(unavailable('budget-exhausted'));
+    // The time runs out as the reader takes its first look at where the session is.
+    const result = await withClock(jump => readMizrahiLoans(seamed({ url: jump }), timing));
+    expect(result).toEqual(unavailable('budget-exhausted'));
     expect(site.requests).toHaveLength(before);
   });
   test('budget-exhausted: a page whose calls never return costs the budget and no more', async () => {
@@ -348,9 +391,17 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(await readMizrahiLoans(at('https://mto.mizrahi-tefahot.co.il.example.invalid/OnlineApp/'))).toEqual(
       unavailable('loans-origin-unexpected'),
     );
-    expect(await readMizrahiLoans(at('https://mto.mizrahi-tefahot.co.il/OnlineApp/'), { budgetMs: 0 })).toEqual(
-      unavailable('budget-exhausted'),
-    );
+    // On the bank application the reader goes on, here only as far as its first check of the time.
+    const onBank = await withClock(jump => {
+      const bank = at('https://mto.mizrahi-tefahot.co.il/OnlineApp/');
+      const url = bank.url.bind(bank);
+      bank.url = () => {
+        jump();
+        return url();
+      };
+      return readMizrahiLoans(bank);
+    });
+    expect(onBank).toEqual(unavailable('budget-exhausted'));
     expect(visited).toEqual([]);
   });
   test('read-failed: an unexpected error never escapes', async () => {
@@ -360,6 +411,95 @@ describe('the loans list is unavailable, with its reason', () => {
       },
     } as unknown as Page;
     expect(await readMizrahiLoans(broken, timing)).toEqual(unavailable('read-failed'));
+  });
+});
+
+describe('a redirect is a step on the way, never the answer', () => {
+  withBrowser();
+  // The poll of the real reader, and answers that come before, between and after its polls.
+  const delays = [0, 100, 300, 800];
+  const slowly = (body: string, delayMs: number): FixtureResponse => ({ status: 200, body, delayMs });
+  const LOGIN = '/login/index.html';
+  const login = (delayMs: number) => (path: string) =>
+    path === LOGIN ? slowly('<!doctype html><title>login</title>', delayMs) : null;
+  test.each(delays)('redirect to the loans address itself, answered %d ms later: the loans are read', async delayMs => {
+    await open({
+      top: visit =>
+        visit % 2 ? { status: 302, location: `${LOANS_PATH}?session=1` } : slowly(f.portalTopHtml(), delayMs),
+    });
+    expect(schedules(await read({ pollMs: 200 }))).toEqual(['reported', 'reported']);
+    expect(requestsFor(LOANS_PATH)).toHaveLength(4);
+  });
+  test.each(delays)('redirect to a login page, answered %d ms later: loans-navigation-redirected', async delayMs => {
+    await open({ top: () => ({ status: 302, location: LOGIN }), other: login(delayMs) });
+    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
+    expect(requestsFor('/OnlineApp/ngOnline')).toHaveLength(0);
+  });
+  test('a chain of redirects is followed to its end, wherever that is', async () => {
+    const hops = (last: FixtureResponse) => (visit: number) =>
+      visit % 3 === 1
+        ? { status: 301, location: `${LOANS_PATH}?hop=1` }
+        : visit % 3 === 2
+          ? { status: 307, location: `${LOANS_PATH}?hop=2` }
+          : last;
+    await open({ top: hops(slowly(f.portalTopHtml(), 300)) });
+    expect(schedules(await read({ pollMs: 200 }))).toEqual(['reported', 'reported']);
+    await page.close();
+    await open({ top: hops({ status: 302, location: LOGIN }), other: login(300) });
+    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
+  });
+  test('the final answer is judged: an error at the loans address is rejected, an error elsewhere is redirected', async () => {
+    await open({
+      top: visit =>
+        visit % 2 ? { status: 302, location: `${LOANS_PATH}?session=1` } : { status: 500, body: 'error', delayMs: 300 },
+    });
+    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-rejected'));
+    await page.close();
+    await open({
+      top: () => ({ status: 302, location: LOGIN }),
+      other: path => (path === LOGIN ? { status: 500, body: 'error', delayMs: 300 } : null),
+    });
+    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
+  });
+  test('only the page answers for the page: a frame beside the loans that fails or redirects changes nothing', async () => {
+    await open({
+      top: () =>
+        f.portalTopHtml({ extra: '<iframe src="/broken-frame"></iframe><iframe src="/moved-frame"></iframe>' }),
+      other: path =>
+        path === '/broken-frame'
+          ? { status: 500, body: 'error' }
+          : path === '/moved-frame'
+            ? { status: 302, location: LOGIN }
+            : login(0)(path),
+    });
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(requestsFor('/broken-frame')).toHaveLength(2);
+    expect(requestsFor(LOGIN)).toHaveLength(2);
+  });
+  const endings: Array<[string, Partial<Routes>, Partial<MizrahiLoansOptions>]> = [
+    ['reported', {}, {}],
+    ['loans-navigation-rejected', { top: () => ({ status: 404, body: 'not found' }) }, {}],
+    ['loans-navigation-failed', { top: () => HANG }, { stepMs: 300 }],
+    ['loans-navigation-redirected', { top: () => ({ status: 302, location: LOGIN }), other: login(0) }, {}],
+    ['budget-exhausted', { middle: () => '<!doctype html><title></title>' }, { budgetMs: 400 }],
+  ];
+  test.each(endings)('the reader stops listening to the page when it returns: %s', async (ending, routes, options) => {
+    await open(routes);
+    const listening = new Set<unknown>();
+    let listened = 0;
+    const watched = seamed({
+      listen: (action, type, handler) => {
+        if (type !== 'response') return;
+        if (action === 'off') listening.delete(handler);
+        else {
+          listening.add(handler);
+          listened += 1;
+        }
+      },
+    });
+    expect(schedules(await readMizrahiLoans(watched, { ...timing, ...options }))[0]).toBe(ending);
+    expect(listened).toBeGreaterThan(0);
+    expect(listening.size).toBe(0);
   });
 });
 
@@ -528,6 +668,7 @@ describe('a schedule is whole or it is unavailable', () => {
     ['schedule-row-amount-invalid', first({ balance: '' })],
     ['schedule-row-sum-mismatch', first({ total: '1,030.01' })],
     ['schedule-balance-increasing', first({ balance: '999.99' })],
+    ['schedule-row-after-zero-balance', { rows: [one, { ...two, balance: '0.00' }, three].map(f.paymentCells) }],
     ['schedule-totals-invalid', totals({ interest: null })],
     ['schedule-last-balance-not-zero', { rows: [one, two, { ...three, balance: '777.77' }].map(f.paymentCells) }],
     ['schedule-principal-total-mismatch', totals({ principal: '3,000.01' })],

@@ -109,14 +109,16 @@ const originOf = (url: string): string => {
     return '';
   }
 };
-const onLoansPage = (run: Run): boolean => {
+// Whether an address is the loans page. A query or a fragment does not matter.
+const isLoansAddress = (run: Run, address: string): boolean => {
   try {
-    const url = new URL(run.page.url());
+    const url = new URL(address);
     return url.origin === run.options.origin && url.pathname === LOANS_PATH;
   } catch {
     return false;
   }
 };
+const onLoansPage = (run: Run): boolean => isLoansAddress(run, run.page.url());
 
 // True once the same verdict has been handed in for the whole settle time.
 // Null, or a different verdict, starts the wait again.
@@ -151,11 +153,9 @@ async function findLoansDocument(run: Run, navigation: Navigation): Promise<Open
   let reason: MizrahiLoansReason = 'loans-frame-missing';
   const settled = settler(run.options.settleMs);
   for (;;) {
-    // The page finished loading somewhere else, or its load broke off.
+    // The page finished loading, and not at the loans address: it went elsewhere.
     if (navigation.outcome === 'loaded' && !onLoansPage(run))
       return { ok: false, reason: 'loans-navigation-redirected' };
-    if (navigation.outcome === 'failed')
-      return { ok: false, reason: onLoansPage(run) ? 'loans-navigation-failed' : 'loans-navigation-redirected' };
     const found = (await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)))
       .filter(answer => isMizrahiLoansDocument(answer.value))
       .map(answer => ({ frame: answer.frame, raw: answer.value }));
@@ -188,9 +188,11 @@ async function findLoansDocument(run: Run, navigation: Navigation): Promise<Open
 }
 
 // What is known of the navigation to the loans page while its frames are looked
-// for. `status` is the answer to the page's own request, as soon as it arrives.
+// for. `answer` is the last answer to a request for the page itself, and where
+// it came from. A redirect is a step towards an answer and is never one: only
+// the response at the end of the chain counts, however long it takes to come.
 interface Navigation {
-  status: number | null;
+  answer: { status: number; address: string } | null;
   // 'loaded': the page and every frame in it loaded. 'timed-out': they did not
   // in the step's time, which says nothing about the loans document.
   outcome: 'pending' | 'loaded' | 'empty' | 'timed-out' | 'failed';
@@ -208,31 +210,41 @@ async function openLoansPage(run: Run): Promise<Opened> {
   if (left(run) <= 0) return fail('budget-exhausted');
   const timeout = Math.min(run.options.stepMs, left(run));
   const until = Date.now() + timeout;
-  const navigation: Navigation = { status: null, outcome: 'pending' };
+  const navigation: Navigation = { answer: null, outcome: 'pending' };
   const main = run.page.mainFrame();
+  const answered = (response: HTTPResponse) => {
+    const status = response.status();
+    // 304 is the page itself, revalidated. Every other 3xx leads somewhere else.
+    if (status >= 300 && status < 400 && status !== 304) return;
+    navigation.answer = { status, address: response.url() };
+  };
   const onResponse = (response: HTTPResponse) => {
     const request = response.request();
-    if (request.isNavigationRequest() && request.frame() === main) navigation.status = response.status();
+    if (request.isNavigationRequest() && request.frame() === main) answered(response);
   };
   run.page.on('response', onResponse);
   try {
     void run.page.goto(`${run.options.origin}${LOANS_PATH}`, { waitUntil: 'domcontentloaded', timeout }).then(
       response => {
-        if (response && navigation.status === null) navigation.status = response.status();
+        if (response && navigation.answer === null)
+          navigation.answer = { status: response.status(), address: response.url() };
         navigation.outcome = response ? 'loaded' : 'empty';
       },
       (error: unknown) => {
         navigation.outcome = error instanceof Error && error.name === 'TimeoutError' ? 'timed-out' : 'failed';
       },
     );
-    while (navigation.status === null) {
+    while (navigation.answer === null) {
       if (navigation.outcome === 'empty') return fail('loans-navigation-rejected');
       if (navigation.outcome !== 'pending' || Date.now() >= until)
         return fail(left(run) <= 0 ? 'budget-exhausted' : 'loans-navigation-failed');
       await pause(run);
     }
+    // The final answer is judged, first by where it came from. An answer from
+    // another address, a login page included, is not the loans page.
+    const { status, address } = navigation.answer;
+    if (!isLoansAddress(run, address)) return fail('loans-navigation-redirected');
     // A revalidated copy of the same page is as good as a fresh one.
-    const { status } = navigation;
     if (!((status >= 200 && status < 300) || status === 304)) return fail('loans-navigation-rejected');
     return await findLoansDocument(run, navigation);
   } finally {

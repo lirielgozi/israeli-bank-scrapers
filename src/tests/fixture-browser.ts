@@ -55,7 +55,8 @@ export async function closeFixtureBrowser(browser: Browser | undefined): Promise
 }
 
 // A string is a page. HANG leaves the request unanswered. Null aborts it.
-export type FixtureResponse = string | { status: number; body?: string; location?: string } | null;
+// `delayMs` holds an answer back, as a slow server would.
+export type FixtureResponse = string | { status: number; body?: string; location?: string; delayMs?: number } | null;
 export const HANG = { status: 0 };
 export interface FixtureSite {
   // Requests answered so far, as "METHOD path?query".
@@ -83,12 +84,18 @@ export async function serveFixtures(
       void request.respond({ status: 200, contentType: 'text/html; charset=utf-8', body: answer });
       return;
     }
-    void request.respond({
-      status: answer.status,
-      contentType: 'text/html; charset=utf-8',
-      headers: answer.location ? { location: answer.location } : {},
-      body: answer.body ?? '',
-    });
+    const respond = () =>
+      void request
+        .respond({
+          status: answer.status,
+          contentType: 'text/html; charset=utf-8',
+          headers: answer.location ? { location: answer.location } : {},
+          body: answer.body ?? '',
+        })
+        // The page may be gone by the time a held-back answer is due.
+        .catch(() => undefined);
+    if (answer.delayMs) setTimeout(respond, answer.delayMs);
+    else respond();
   });
   return site;
 }
