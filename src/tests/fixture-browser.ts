@@ -1,4 +1,6 @@
 import fs from 'fs';
+import os from 'os';
+import path from 'path';
 import puppeteer, { type Browser, type Page } from 'puppeteer';
 
 // A browser for synthetic local documents only. It cannot reach any host: name
@@ -25,12 +27,31 @@ function executablePath(): string {
   return found;
 }
 
-export function launchFixtureBrowser(): Promise<Browser> {
-  return puppeteer.launch({
+// The browser's profile is a temporary directory of the test's own, so that
+// removing it is the test's business and not the browser's. On Windows the
+// files of a profile can stay held after Chrome has exited, and a profile
+// that cannot be removed must not fail a suite whose tests all passed.
+const profiles = new WeakMap<Browser, string>();
+export async function launchFixtureBrowser(): Promise<Browser> {
+  const userDataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'mizrahi-fixture-chrome-'));
+  const browser = await puppeteer.launch({
     headless: true,
     executablePath: executablePath(),
+    userDataDir,
     args: ['--disable-gpu', '--host-resolver-rules=MAP * ~NOTFOUND', ...(process.env.CI ? ['--no-sandbox'] : [])],
   });
+  profiles.set(browser, userDataDir);
+  return browser;
+}
+export async function closeFixtureBrowser(browser: Browser | undefined): Promise<void> {
+  if (!browser) return;
+  const userDataDir = profiles.get(browser);
+  await browser.close();
+  // A few quick tries, then the directory is left to the system's own cleanup.
+  if (userDataDir)
+    await fs.promises
+      .rm(userDataDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+      .catch(() => undefined);
 }
 
 // A string is a page. HANG leaves the request unanswered. Null aborts it.

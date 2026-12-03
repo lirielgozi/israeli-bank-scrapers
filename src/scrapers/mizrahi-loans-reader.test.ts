@@ -4,6 +4,7 @@ import {
   HANG,
   type FixtureResponse,
   type FixtureSite,
+  closeFixtureBrowser,
   launchFixtureBrowser,
   serveFixtures,
 } from '../tests/fixture-browser';
@@ -53,7 +54,7 @@ beforeAll(async () => {
   browser = await launchFixtureBrowser();
 });
 afterAll(async () => {
-  await browser?.close();
+  await closeFixtureBrowser(browser);
 });
 afterEach(async () => {
   if (page && !page.isClosed()) await page.close();

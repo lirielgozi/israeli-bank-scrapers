@@ -1,5 +1,5 @@
 import { type Browser, type Page } from 'puppeteer';
-import { launchFixtureBrowser } from '../tests/fixture-browser';
+import { closeFixtureBrowser, launchFixtureBrowser } from '../tests/fixture-browser';
 import * as f from './fixtures/mizrahi-loans';
 import {
   MIZRAHI_LOANS_SPEC,
@@ -30,7 +30,7 @@ beforeAll(async () => {
   page = await browser.newPage();
 });
 afterAll(async () => {
-  await browser?.close();
+  await closeFixtureBrowser(browser);
 });
 
 const loansRaw = async (overrides: Partial<f.LoansPage> = {}): Promise<RawGridDocument> => {

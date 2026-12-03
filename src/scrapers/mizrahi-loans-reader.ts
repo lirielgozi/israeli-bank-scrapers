@@ -59,7 +59,8 @@ interface Run {
 }
 const left = (run: Run) => run.deadline - Date.now();
 const pause = (run: Run) => new Promise<void>(resolve => setTimeout(resolve, Math.max(1, run.options.pollMs)));
-function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
+// Rejects when the work has not settled in time. The work itself is not stopped.
+export function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error('timed out')), Math.max(1, ms));
     work.then(

@@ -1,5 +1,11 @@
 import { type Browser, type Page } from 'puppeteer';
-import { FIXTURE_ORIGIN, launchFixtureBrowser } from '../tests/fixture-browser';
+import {
+  FIXTURE_ORIGIN,
+  HANG,
+  closeFixtureBrowser,
+  launchFixtureBrowser,
+  serveFixtures,
+} from '../tests/fixture-browser';
 import fixture from './fixtures/mizrahi-products';
 import { readMizrahiProducts } from './mizrahi-products';
 
@@ -60,7 +66,7 @@ beforeAll(async () => {
   page = await browser.newPage();
 });
 afterAll(async () => {
-  await browser?.close();
+  await closeFixtureBrowser(browser);
 });
 
 async function read(overrides: Partial<Portal> = {}) {
@@ -312,6 +318,78 @@ describe('the deposits are unavailable, with their reason', () => {
   });
 });
 
+describe('a frame that never loads', () => {
+  // The menu, the frame it fills, and one more frame whose request is never answered.
+  async function readBeside(stuckFrame: string, componentMs?: number) {
+    const stuck = await browser.newPage();
+    try {
+      await serveFixtures(stuck, url => (url.pathname === '/hang' ? HANG : null));
+      // The stuck frame is added once the page is loaded: a page never finishes
+      // loading around a frame that never answers.
+      await stuck.setContent(`${MENU}<iframe id="content"></iframe><div id="beside"></div>`);
+      await stuck.evaluate(
+        ({ mortgage, deposits, frame }) => {
+          const content = document.querySelectorAll('iframe')[0];
+          (document.querySelector('#beside') as HTMLElement).innerHTML = frame;
+          document.querySelectorAll('a').forEach(a =>
+            a.addEventListener('click', e => {
+              e.preventDefault();
+              content.srcdoc = a.id ? deposits : mortgage;
+            }),
+          );
+        },
+        {
+          mortgage: MORTGAGE,
+          deposits: DEPOSITS,
+          frame: `<iframe ${stuckFrame} src="${FIXTURE_ORIGIN}/hang"></iframe>`,
+        },
+      );
+      // The same page, counting the calls that run inside the stuck frame.
+      const hung = stuck.frames()[2];
+      let entered = 0;
+      const watched = new Proxy(stuck, {
+        get(target, key) {
+          const value: unknown = Reflect.get(target, key);
+          if (key !== 'frames') return typeof value === 'function' ? (value.bind(target) as unknown) : value;
+          return () =>
+            target.frames().map(frame =>
+              frame !== hung
+                ? frame
+                : new Proxy(frame, {
+                    get(inner, innerKey) {
+                      if (innerKey === 'evaluate') entered += 1;
+                      const member: unknown = Reflect.get(inner, innerKey);
+                      return typeof member === 'function' ? (member.bind(inner) as unknown) : member;
+                    },
+                  }),
+            );
+        },
+      });
+      const started = Date.now();
+      const result = await readMizrahiProducts(watched, { componentMs, loans: { origin: FIXTURE_ORIGIN } });
+      return { result, elapsed: Date.now() - started, entered };
+    } finally {
+      await stuck.close();
+    }
+  }
+  test('a hidden one is skipped before anything runs inside it, and costs no time', async () => {
+    // The real wait of 8 seconds per component: nothing here may come near it.
+    const { result, elapsed, entered } = await readBeside('style="display:none"');
+    expect(result.mortgage?.tracks).toHaveLength(6);
+    expect(result.deposits?.records).toHaveLength(2);
+    expect([result.mortgageReason, result.depositsReason]).toEqual([null, null]);
+    expect(entered).toBe(0);
+    expect(elapsed).toBeLessThan(2000);
+  });
+  test('a visible one costs the wait at most, and the component beside it is still read', async () => {
+    const { result, elapsed, entered } = await readBeside('', 700);
+    expect(result.mortgage?.tracks).toHaveLength(6);
+    expect(result.deposits?.records).toHaveLength(2);
+    expect(entered).toBeGreaterThan(0);
+    expect(elapsed).toBeLessThan(3000);
+  });
+});
+
 describe('the page itself fails', () => {
   // A stand-in page: one menu link that matches, and whatever else the test says.
   const stub = (parts: { click?: () => Promise<void>; links?: () => Promise<unknown[]> }): Page => {
@@ -342,5 +420,42 @@ describe('the page itself fails', () => {
       'read-failed',
       'read-failed',
     ]);
+  });
+  test('a menu that never answers costs the wait and no more', async () => {
+    const never = () => new Promise<never>(() => undefined);
+    const started = Date.now();
+    expect(await reasons(stub({ links: never }))).toEqual(['read-failed', 'read-failed']);
+    expect(await reasons(stub({ click: never }))).toEqual(['menu-click-failed', 'menu-click-failed']);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+  test('a frame in sight that never answers costs the wait and no more', async () => {
+    // A frame with no frame around it is in sight, and this one never answers a look.
+    const silent = { parentFrame: () => null, evaluate: () => new Promise(() => undefined) };
+    const page = { ...stub({}), frames: () => [silent] } as unknown as Page;
+    const started = Date.now();
+    expect(await reasons(page)).toEqual(['frames-unreadable', 'frames-unreadable']);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+  test('the loans are read last, after the mortgage and the deposits', async () => {
+    const calls: string[] = [];
+    const page = {
+      $$: () => {
+        calls.push('menu');
+        return Promise.resolve([{ evaluate: () => Promise.resolve('shown'), click: () => Promise.resolve() }]);
+      },
+      frames: () => {
+        calls.push('frames');
+        return [];
+      },
+      url: () => {
+        calls.push('loans');
+        return 'about:blank';
+      },
+    } as unknown as Page;
+    await readMizrahiProducts(page, { componentMs: 50, loans: { origin: FIXTURE_ORIGIN } });
+    expect(calls.filter(call => call === 'menu')).toHaveLength(2);
+    expect(calls.filter(call => call === 'loans')).toHaveLength(1);
+    expect(calls.indexOf('loans')).toBe(calls.length - 1);
+    expect(calls.lastIndexOf('frames')).toBeGreaterThan(calls.lastIndexOf('menu'));
   });
 });

@@ -8,7 +8,7 @@ import type {
   MizrahiMortgageReason,
   MizrahiProducts,
 } from '../mizrahi-products';
-import { type MizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
+import { type MizrahiLoansOptions, bounded, readMizrahiLoans } from './mizrahi-loans-reader';
 
 // Reason codes only: no value read from the bank is ever logged.
 const debug = getDebug('mizrahi-products');
@@ -109,11 +109,14 @@ export function parseMizrahiDeposits(
 
 // Exact read-only menu destinations from the source handoff. Run once, AFTER
 // all checking accounts, so portal navigation cannot change their scrape scope.
-async function navigate(page: Page, deposits: boolean): Promise<MizrahiMenuReason | null> {
+async function navigate(page: Page, deposits: boolean, waitMs: number): Promise<MizrahiMenuReason | null> {
+  // The menu has the same wait as the frames after it, and no call outlives it.
+  const deadline = Date.now() + waitMs;
+  const inTime = <T>(work: Promise<T>) => bounded(work, deadline - Date.now());
   const candidates = [];
   let hidden = 0;
-  for (const h of await page.$$('a')) {
-    const match = await h.evaluate((e, isDeposit) => {
+  for (const h of await inTime(page.$$('a'))) {
+    const evaluated = h.evaluate((e, isDeposit) => {
       const el = e as HTMLElement;
       const shown = !!el.getBoundingClientRect().width && !!el.getBoundingClientRect().height;
       // textContent only tells a link that is not rendered apart from no link.
@@ -125,40 +128,65 @@ async function navigate(page: Page, deposits: boolean): Promise<MizrahiMenuReaso
         : label === 'הלוואות ומשכנתאות';
       return wanted ? (shown ? 'shown' : 'hidden') : 'other';
     }, deposits);
+    const match = await inTime(evaluated);
     if (match === 'shown') candidates.push(h);
     if (match === 'hidden') hidden += 1;
   }
   if (candidates.length > 1) return 'menu-link-ambiguous';
   if (!candidates.length) return hidden ? 'menu-link-hidden' : 'menu-link-missing';
   try {
-    await candidates[0].click();
+    await inTime(candidates[0].click());
   } catch {
     return 'menu-click-failed';
   }
   return null;
 }
-async function visibleFrame(frame: Frame): Promise<boolean> {
+
+// Whether a frame is on screen, judged from outside it: every call here runs in
+// the document that embeds the frame, never in the frame itself. A frame that
+// is out of sight is not entered at all, so one that never loads costs nothing.
+// Its embedding document can still tell whether it holds the component, and
+// that is all 'hidden-holding' says. Every call is bounded by the deadline.
+type FrameSight = 'shown' | 'hidden' | 'hidden-holding';
+async function frameSight(frame: Frame, component: string, deadline: number): Promise<FrameSight> {
+  const inTime = <T>(work: Promise<T>) => bounded(work, deadline - Date.now());
+  let holding = false;
   try {
     for (let current: Frame | null = frame; current?.parentFrame(); current = current.parentFrame()) {
-      const element = await current.frameElement();
-      if (!element) return false;
+      const element = await inTime(current.frameElement());
+      if (!element) return 'hidden';
       try {
-        const visible = await element.evaluate(e => {
-          if (!e.isConnected || !e.getBoundingClientRect().width || !e.getBoundingClientRect().height) return false;
-          for (let ancestor: Element | null = e; ancestor; ancestor = ancestor.parentElement) {
-            const style = getComputedStyle(ancestor);
-            if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
-          }
-          return true;
-        });
-        if (!visible) return false;
+        const seen = await inTime(
+          element.evaluate(
+            (e, selector) => {
+              let holds = false;
+              if (selector) {
+                try {
+                  holds = !!e.contentDocument?.querySelector(selector);
+                } catch {
+                  holds = false;
+                }
+              }
+              let visible = e.isConnected && !!e.getBoundingClientRect().width && !!e.getBoundingClientRect().height;
+              for (let ancestor: Element | null = e; visible && ancestor; ancestor = ancestor.parentElement) {
+                const style = getComputedStyle(ancestor);
+                if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0)
+                  visible = false;
+              }
+              return { visible, holds };
+            },
+            current === frame ? component : null,
+          ),
+        );
+        if (current === frame) holding = seen.holds;
+        if (!seen.visible) return holding ? 'hidden-holding' : 'hidden';
       } finally {
-        await element.dispose();
+        await inTime(element.dispose()).catch(() => undefined);
       }
     }
-    return true;
+    return 'shown';
   } catch {
-    return false;
+    return holding ? 'hidden-holding' : 'hidden';
   }
 }
 
@@ -201,7 +229,9 @@ async function readComponent(
   waitMs: number,
 ): Promise<Read<MizrahiMortgage | MizrahiDeposits, Reason>> {
   const progress: Reason[] = deposits ? DEPOSITS_PROGRESS : MORTGAGE_PROGRESS;
-  const menu = await navigate(page, deposits);
+  const component = deposits ? '.sky-my-deposits' : '.sky-maslolim';
+  const hiddenReason = deposits ? 'deposits-frame-hidden' : 'mortgage-frame-hidden';
+  const menu = await navigate(page, deposits, waitMs);
   if (menu) return { value: null, reason: menu };
   const deadline = Date.now() + waitMs;
   let reason: Reason = 'frames-unreadable';
@@ -213,10 +243,13 @@ async function readComponent(
     };
     for (const frame of page.frames()) {
       // Child-document geometry does not reflect hidden embedding frames, so a
-      // hidden frame never supplies a value. It is still looked at, only to say
-      // that the component is there but out of sight.
-      const shown = await visibleFrame(frame);
-      const raw = await frame
+      // hidden frame never supplies a value, and nothing is run inside it.
+      const sight = await frameSight(frame, component, deadline);
+      if (sight !== 'shown') {
+        if (sight === 'hidden-holding') note(hiddenReason);
+        continue;
+      }
+      const evaluated = frame
         .evaluate(isDeposit => {
           const visible = (e: Element) =>
             !!e.getBoundingClientRect().width &&
@@ -274,14 +307,14 @@ async function readComponent(
           return { activeFilter: text(filters[0]), fields };
         }, deposits)
         .catch(() => null);
+      // A frame that does not answer costs the rest of the wait, never more.
+      const raw = await bounded(evaluated, deadline - Date.now()).catch(() => null);
       if (!raw) continue;
-      const hiddenReason = deposits ? 'deposits-frame-hidden' : 'mortgage-frame-hidden';
       if (raw.reason !== undefined) {
-        if (shown) note(raw.reason);
-        else if (progress.indexOf(raw.reason) > 0) note(hiddenReason);
+        note(raw.reason);
         continue;
       }
-      if (!shown || !(await visibleFrame(frame))) {
+      if ((await frameSight(frame, component, deadline)) !== 'shown') {
         note(hiddenReason);
         continue;
       }
