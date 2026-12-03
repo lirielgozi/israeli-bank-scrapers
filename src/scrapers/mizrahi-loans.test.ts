@@ -61,6 +61,12 @@ const payment = (overrides: Partial<f.FixturePayment>, base = f.SCHEDULE_B[0]) =
 const scheduleB = (first: Partial<f.FixturePayment>): Partial<f.SchedulePage> => ({
   rows: [payment(first), ...f.SCHEDULE_B.slice(1).map(f.paymentCells)],
 });
+// The three sums of some payments, written as the bank writes its totals.
+const ownTotals = (rows: f.FixturePayment[]) => {
+  const sum = (key: 'principal' | 'interest' | 'total') =>
+    f.money(rows.reduce((agorot, row) => agorot + (parseMizrahiAgorot(row[key]) ?? NaN), 0));
+  return { principal: sum('principal'), interest: sum('interest'), payments: sum('total') };
+};
 // Loan A's schedule as the bank pages it: fifty rows, then the last ten.
 const pageOne: Partial<f.SchedulePage> = {
   rows: f.SCHEDULE_A.slice(0, 50).map(f.paymentCells),
@@ -133,6 +139,9 @@ describe('strict value parsing', () => {
     expect(check(`${origin}/Online/Loan/P512.aspx?misHalvaa=4400987654`)).toBe('schedule-popup-loan-mismatch');
     expect(check(`${origin}/Online/Loan/P512.aspx?misHalvaa=`)).toBe('schedule-popup-loan-mismatch');
     expect(check(`${origin}/Online/Loan/P512.aspx?misHalvaa=44001x3456`)).toBe('schedule-popup-loan-mismatch');
+    // A number that begins, ends or sits inside the loan's number is another loan.
+    for (const other of ['44001234', '440012345678', '0123456', '994400123456', '00'])
+      expect(check(`${origin}/Online/Loan/P512.aspx?misHalvaa=${other}`)).toBe('schedule-popup-loan-mismatch');
     for (const bad of [
       'about:blank',
       'not a url',
@@ -376,6 +385,18 @@ describe('loans document', () => {
     expect(await loansReason({ total: '₪ 43,734.99' })).toBe('loans-total-mismatch');
     expect(await loansReason({ total: '₪ 43,735.00' })).toBe('reported');
   });
+  test('the total is compared in whole agorot, whatever the binary fraction of a balance', async () => {
+    // Amounts that are not exact in binary: 1.15 times 100 is a hair under 115.
+    for (const balance of ['1.15', '0.29', '8.70', '1,001.10', '4.35'])
+      expect(await loansReason({ rows: [loan({ balance })], total: `₪ ${balance}` })).toBe('reported');
+    const rows = [
+      loan({ balance: '1.15' }),
+      loan({ balance: '0.29' }, f.LOAN_B),
+      loan({ number: '4400555555', balance: '4.35' }),
+    ];
+    expect(await loansReason({ rows, total: '₪ 5.79' })).toBe('reported');
+    expect(await loansReason({ rows, total: '₪ 5.78' })).toBe('loans-total-mismatch');
+  });
 });
 
 describe('schedule document', () => {
@@ -428,11 +449,58 @@ describe('schedule document', () => {
       principalBalance: 0,
     });
   });
-  test('schedule-pages-missing: no partial schedule, ever', async () => {
-    expect(parseMizrahiSchedule([])).toEqual({ status: 'unavailable', reason: 'schedule-pages-missing' });
+  test('no partial schedule, ever: a first page alone, or no page at all, is unavailable', async () => {
+    expect(parseMizrahiSchedule([])).toEqual({ status: 'unavailable', reason: 'schedule-no-rows' });
     const partial = parseMizrahiSchedule([await scheduleRaw(pageOne)]);
-    expect(partial).toEqual({ status: 'unavailable', reason: 'schedule-pages-missing' });
+    expect(partial).toEqual({ status: 'unavailable', reason: 'schedule-last-balance-not-zero' });
     expect(partial).not.toHaveProperty('payments');
+  });
+  test('totals stated per page never make a page a whole schedule', async () => {
+    // Page 1 of 60 payments, with the three totals being that page's own sums.
+    const own = { ...pageOne, totals: ownTotals(f.SCHEDULE_A.slice(0, 50)) };
+    expect(own.totals).toEqual({ principal: '50,000.00', interest: '9,318.75', payments: '59,318.75' });
+    const first = await scheduleRaw(own);
+    expect(evaluateMizrahiSchedule([first])).toEqual({ status: 'incomplete', nextPaymentNumber: 51 });
+    expect(parseMizrahiSchedule([first])).toEqual({ status: 'unavailable', reason: 'schedule-last-balance-not-zero' });
+    // The same page with no pager at all, so with nothing that says it continues.
+    expect(await scheduleReason({ ...own, pager: false })).toBe('schedule-last-balance-not-zero');
+    // Both pages, each with its own sums, and both pages under the first page's sums.
+    const second = { ...pageTwo, totals: ownTotals(f.SCHEDULE_A.slice(50)) };
+    expect(await scheduleReason(own, second)).toBe('schedule-totals-changed');
+    expect(await scheduleReason(own, { ...pageTwo, totals: own.totals })).toBe('schedule-principal-total-mismatch');
+  });
+  test('schedule-last-balance-not-zero: rows that add up to the stated totals and do not pay the loan off', async () => {
+    const [one, two, three] = f.SCHEDULE_B;
+    const rows = [one, two, { ...three, balance: '777.77' }].map(f.paymentCells);
+    expect(parseMizrahiSchedule([await scheduleRaw({ rows })])).toEqual({
+      status: 'unavailable',
+      reason: 'schedule-last-balance-not-zero',
+    });
+    expect(await scheduleReason({ rows, pager: true })).toBe('schedule-last-balance-not-zero');
+    expect(await scheduleReason({ rows: [one, two, { ...three, balance: '0.01' }].map(f.paymentCells) })).toBe(
+      'schedule-last-balance-not-zero',
+    );
+  });
+  test('schedule-balance-increasing: on a page or across pages, while a level balance is fine', async () => {
+    const [one, two, three] = f.SCHEDULE_B;
+    expect(await scheduleReason({ rows: [one, { ...two, balance: '2,000.01' }, three].map(f.paymentCells) })).toBe(
+      'schedule-balance-increasing',
+    );
+    const rising = f.SCHEDULE_A.slice(50).map((p, i) => f.paymentCells(i ? p : { ...p, balance: '10,000.01' }));
+    expect(await scheduleReason(pageOne, { ...pageTwo, rows: rising })).toBe('schedule-balance-increasing');
+    // Interest only at first, the whole principal at the end.
+    const level = [
+      { ...one, principal: '0.00', total: '30.00', balance: '3,000.00' },
+      { ...two, principal: '0.00', total: '20.00', balance: '3,000.00' },
+      { ...three, principal: '3,000.00', total: '3,010.00', balance: '0.00' },
+    ];
+    expect(await scheduleReason({ rows: level.map(f.paymentCells), totals: ownTotals(level) })).toBe('reported');
+  });
+  test('the last page is known by its zero balance, not by its pager: a "next" still offered changes nothing', async () => {
+    const last = await scheduleRaw(pageTwo);
+    expect(last.nextControls).toBe(2);
+    expect(parseMizrahiSchedule([await scheduleRaw(pageOne), last]).status).toBe('reported');
+    expect(await scheduleReason({ pager: true })).toBe('reported');
   });
   test('the interest total is found under either of its two noted ids, never under both', async () => {
     expect(await scheduleReason({ interestId: 'lblTashRibit' })).toBe('reported');
@@ -524,17 +592,18 @@ describe('schedule document', () => {
       'schedule-totals-changed',
     );
   });
-  test('schedule-principal-total-mismatch: rows over the stated principal, or short with no page left', async () => {
+  test('schedule-principal-total-mismatch: a paid-off schedule over or under the stated principal', async () => {
     expect(await scheduleReason({ totals: { ...f.SCHEDULE_B_TOTALS, principal: '2,999.99' } })).toBe(
       'schedule-principal-total-mismatch',
     );
     expect(await scheduleReason({ totals: { ...f.SCHEDULE_B_TOTALS, principal: '3,000.01' } })).toBe(
       'schedule-principal-total-mismatch',
     );
-    const lastPage = { ...pageTwo, next: 'type="button" disabled' };
-    expect(await scheduleReason(pageOne, { ...lastPage, rows: f.SCHEDULE_A.slice(50, 59).map(f.paymentCells) })).toBe(
-      'schedule-principal-total-mismatch',
-    );
+  });
+  test('a schedule that stops short of its last payment is unavailable, whatever its pager shows', async () => {
+    const short = f.SCHEDULE_A.slice(50, 59).map(f.paymentCells);
+    for (const next of ['type="button"', 'type="button" disabled'])
+      expect(await scheduleReason(pageOne, { ...pageTwo, next, rows: short })).toBe('schedule-last-balance-not-zero');
   });
   test('schedule-interest-total-mismatch', async () => {
     expect(await scheduleReason({ totals: { ...f.SCHEDULE_B_TOTALS, interest: '60.01' } })).toBe(
@@ -558,6 +627,21 @@ describe('clicks', () => {
     });
   const recorder =
     '<script>window.opened = []; window.openSchedule = function (n) { window.opened.push(n); };</script>';
+  test('a loan number is matched whole: a number that begins, ends or sits inside another is another loan', async () => {
+    const numbers = ['44001234', '4400123456', '994400123456', '0012345'];
+    const rows = numbers.map(number =>
+      f.loanCells({ ...f.LOAN_A, number, link: f.LOAN_A.link.replace(f.LOAN_A.number, number) }),
+    );
+    for (const number of numbers) {
+      await page.setContent(f.loansHtml({ extra: recorder, rows }));
+      expect(await clickLink(number)).toBe('clicked');
+      expect(await clicks()).toEqual([number]);
+    }
+    await page.setContent(f.loansHtml({ extra: recorder, rows }));
+    for (const part of ['4400', '440012345', '123456', '4400123456994400123456', ''])
+      expect(await clickLink(part)).toBe('row-missing');
+    expect(await clicks()).toEqual([]);
+  });
   test('the schedule link of exactly the asked loan is clicked, once', async () => {
     await page.setContent(f.loansHtml({ extra: recorder }));
     expect(await clickLink('4400987654')).toBe('clicked');

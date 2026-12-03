@@ -89,12 +89,13 @@ export type MizrahiLoanScheduleReason =
   | 'schedule-dates-not-increasing'
   | 'schedule-row-amount-invalid'
   | 'schedule-row-sum-mismatch'
+  | 'schedule-balance-increasing'
   | 'schedule-totals-invalid'
   | 'schedule-totals-changed'
+  | 'schedule-last-balance-not-zero'
   | 'schedule-principal-total-mismatch'
   | 'schedule-interest-total-mismatch'
   | 'schedule-payments-total-mismatch'
-  | 'schedule-pages-missing'
   | 'schedule-paging-failed'
   | 'schedule-too-many-pages';
 export interface MizrahiLoanPayment {

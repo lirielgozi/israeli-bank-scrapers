@@ -276,6 +276,11 @@ async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise
     pages.push(got.raw);
     const result = evaluateMizrahiSchedule(pages);
     if (result.status !== 'incomplete') return result;
+    // The balance has not reached zero, so the schedule goes on. With nowhere
+    // to go it is not whole. A "next" that is still offered proves nothing by
+    // itself either: the grid may offer it on its last page too, and then the
+    // click below brings no page that follows.
+    if (got.raw.nextControls === 0) return fail('schedule-last-balance-not-zero');
     if (pages.length >= MAX_PAGES) return fail('schedule-too-many-pages');
     if (left(run) <= 0) return fail('budget-exhausted');
     const next = await call(run, got.frame.evaluate(clickMizrahiGridNext, MIZRAHI_SCHEDULE_SPEC.tableId)).catch(

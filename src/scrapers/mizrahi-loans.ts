@@ -376,17 +376,24 @@ export const unavailableMizrahiSchedule = (reason: MizrahiLoanScheduleReason): M
 });
 export type MizrahiScheduleEvaluation = MizrahiLoanSchedule | { status: 'incomplete'; nextPaymentNumber: number };
 
-// Judges the pages of one schedule read so far, in order. 'incomplete' means
-// every row so far is valid, the principal read is still short of the bank's
-// stated total and the grid offers a next page. Nothing partial is ever
-// returned as a schedule.
+// Judges the pages of one schedule read so far, in order. A schedule is whole
+// only when ALL of this holds: payment numbers run 1..N with no gap, every
+// row's principal and interest make its payment, the principal balance never
+// rises from one row to the next and is exactly zero after the last row, and
+// the three columns add up to the bank's three stated totals.
+// The zero balance is what says the last page was read. The stated totals
+// cannot say it alone: totals stated per page would agree with any single page.
+// 'incomplete' means every row so far is valid and the balance has not reached
+// zero yet, so the schedule continues on a page not read. Whether such a page
+// can be had is the caller's business. Nothing partial is ever returned as a
+// schedule.
 export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiScheduleEvaluation {
   const fail = unavailableMizrahiSchedule;
-  if (!pages.length) return fail('schedule-pages-missing');
   const payments: MizrahiLoanPayment[] = [];
   const sums = { principal: 0, interest: 0, payments: 0 };
   let totals: typeof sums | null = null;
   let lastDate = '';
+  let lastBalance: number | null = null;
   for (const raw of pages) {
     if (raw.readyState !== 'complete') return fail('schedule-document-not-ready');
     if (!cleanMizrahiText(raw.title).startsWith(MIZRAHI_SCHEDULE_TITLE)) return fail('schedule-title-mismatch');
@@ -415,6 +422,8 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
       if (principal === null || interest === null || total === null || principalBalance === null)
         return fail('schedule-row-amount-invalid');
       if (principal + interest !== total) return fail('schedule-row-sum-mismatch');
+      if (lastBalance !== null && principalBalance > lastBalance) return fail('schedule-balance-increasing');
+      lastBalance = principalBalance;
       lastDate = date;
       sums.principal += principal;
       sums.interest += interest;
@@ -444,10 +453,9 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
       return fail('schedule-totals-changed');
     totals = { principal: stated.principal, interest: stated.interest, payments: stated.payments };
   }
-  if (!totals) return fail('schedule-pages-missing');
-  // All pages were read exactly when the rows add up to the bank's own totals.
-  if (sums.principal < totals.principal && pages[pages.length - 1].nextControls > 0)
-    return { status: 'incomplete', nextPaymentNumber: payments.length + 1 };
+  // No page at all is no rows at all.
+  if (!totals || lastBalance === null) return fail('schedule-no-rows');
+  if (lastBalance !== 0) return { status: 'incomplete', nextPaymentNumber: payments.length + 1 };
   if (sums.principal !== totals.principal) return fail('schedule-principal-total-mismatch');
   if (sums.interest !== totals.interest) return fail('schedule-interest-total-mismatch');
   if (sums.payments !== totals.payments) return fail('schedule-payments-total-mismatch');
@@ -461,11 +469,11 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
   };
 }
 
-// The pages handed in are all there is: a schedule still short of its stated
-// total is unavailable, never a shorter schedule.
+// The pages handed in are all there is: a schedule whose balance has not
+// reached zero is unavailable, never a shorter schedule.
 export function parseMizrahiSchedule(pages: RawGridDocument[]): MizrahiLoanSchedule {
   const result = evaluateMizrahiSchedule(pages);
-  return result.status === 'incomplete' ? unavailableMizrahiSchedule('schedule-pages-missing') : result;
+  return result.status === 'incomplete' ? unavailableMizrahiSchedule('schedule-last-balance-not-zero') : result;
 }
 
 // The first payment number a schedule page shows, to tell a new page from the
