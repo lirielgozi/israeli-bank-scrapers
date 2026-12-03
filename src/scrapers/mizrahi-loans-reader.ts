@@ -1,4 +1,4 @@
-import type { Frame, Page } from 'puppeteer';
+import type { Frame, HTTPResponse, Page } from 'puppeteer';
 import { getDebug } from '../helpers/debug';
 import type {
   MizrahiLoan,
@@ -43,6 +43,10 @@ export interface MizrahiLoansOptions {
   pollMs: number;
   // How long a verdict on a loaded document must hold before it is final.
   settleMs: number;
+  // How long past the budget the backstop waits before it returns what there is.
+  backstopMs: number;
+  // How long one look into a frame waits for the frame to answer.
+  scanMs: number;
 }
 const DEFAULTS: MizrahiLoansOptions = {
   origin: MIZRAHI_APP_ORIGIN,
@@ -50,6 +54,8 @@ const DEFAULTS: MizrahiLoansOptions = {
   stepMs: 15000,
   pollMs: 200,
   settleMs: 3000,
+  backstopMs: 5000,
+  scanMs: 1000,
 };
 
 interface Run {
@@ -75,8 +81,27 @@ export function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
     );
   });
 }
-// No call into the page may outlive the budget.
-const call = <T>(run: Run, work: Promise<T>) => bounded(work, Math.min(5000, left(run)));
+// No call into the page may outlive the budget. A frame that went away throws
+// at the call itself, before there is a promise, which is a failed call too.
+const call = <T>(run: Run, work: () => Promise<T>) => bounded(Promise.resolve().then(work), Math.min(5000, left(run)));
+// A look into a frame. A frame that is still loading may not answer for as long
+// as it loads, so a look gives up early and is simply taken again.
+const look = <T>(run: Run, work: () => Promise<T>) =>
+  bounded(Promise.resolve().then(work), Math.min(run.options.scanMs, left(run)));
+// One look into every frame of the page, all at once. A frame that fails or
+// does not answer in time is left out of this look: an unrelated frame that
+// never loads must not hold up the frames that have.
+async function scan<T>(run: Run, read: (frame: Frame) => Promise<T>): Promise<Array<{ frame: Frame; value: T }>> {
+  const answers = await Promise.all(
+    run.page.frames().map(frame =>
+      look(run, () => read(frame)).then(
+        value => ({ frame, value }),
+        () => null,
+      ),
+    ),
+  );
+  return answers.filter((answer): answer is { frame: Frame; value: T } => answer !== null);
+}
 const originOf = (url: string): string => {
   try {
     return new URL(url).origin;
@@ -120,17 +145,20 @@ type Opened =
 // Exactly one frame may hold the loans document. A list with loans is taken at
 // once. Anything else on a loaded document, a stated "no loans" included, has
 // to hold for the settle time first, so a page still filling is not believed.
-async function findLoansDocument(run: Run): Promise<Opened> {
+async function findLoansDocument(run: Run, navigation: Navigation): Promise<Opened> {
   const cut = left(run) < run.options.stepMs;
   const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
   let reason: MizrahiLoansReason = 'loans-frame-missing';
   const settled = settler(run.options.settleMs);
   for (;;) {
-    const found: Array<{ frame: Frame; raw: RawGridDocument }> = [];
-    for (const frame of run.page.frames()) {
-      const raw = await call(run, frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)).catch(() => null);
-      if (raw && isMizrahiLoansDocument(raw)) found.push({ frame, raw });
-    }
+    // The page finished loading somewhere else, or its load broke off.
+    if (navigation.outcome === 'loaded' && !onLoansPage(run))
+      return { ok: false, reason: 'loans-navigation-redirected' };
+    if (navigation.outcome === 'failed')
+      return { ok: false, reason: onLoansPage(run) ? 'loans-navigation-failed' : 'loans-navigation-redirected' };
+    const found = (await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)))
+      .filter(answer => isMizrahiLoansDocument(answer.value))
+      .map(answer => ({ frame: answer.frame, raw: answer.value }));
     let verdict: Opened | null = null;
     if (found.length > 1) reason = 'two-frames-matched';
     else if (!found.length) reason = onLoansPage(run) ? 'loans-frame-missing' : 'loans-navigation-redirected';
@@ -159,28 +187,57 @@ async function findLoansDocument(run: Run): Promise<Opened> {
   return { ok: false, reason: cut ? 'budget-exhausted' : reason };
 }
 
+// What is known of the navigation to the loans page while its frames are looked
+// for. `status` is the answer to the page's own request, as soon as it arrives.
+interface Navigation {
+  status: number | null;
+  // 'loaded': the page and every frame in it loaded. 'timed-out': they did not
+  // in the step's time, which says nothing about the loans document.
+  outcome: 'pending' | 'loaded' | 'empty' | 'timed-out' | 'failed';
+}
+
 // The route that was observed is the page's own address. How an automated
 // session reaches it is not verified: every way this can go wrong has a reason.
+// The navigation is started and not waited for: it only finishes when every
+// frame of the page has loaded, and one slow frame that has nothing to do with
+// the loans must not cost the loans. What is waited for is the answer to the
+// page's own request, and then the loans document itself.
 async function openLoansPage(run: Run): Promise<Opened> {
   const fail = (reason: MizrahiLoansReason): Opened => ({ ok: false, reason });
   if (originOf(run.page.url()) !== run.options.origin) return fail('loans-origin-unexpected');
   if (left(run) <= 0) return fail('budget-exhausted');
   const timeout = Math.min(run.options.stepMs, left(run));
-  let status: number;
+  const until = Date.now() + timeout;
+  const navigation: Navigation = { status: null, outcome: 'pending' };
+  const main = run.page.mainFrame();
+  const onResponse = (response: HTTPResponse) => {
+    const request = response.request();
+    if (request.isNavigationRequest() && request.frame() === main) navigation.status = response.status();
+  };
+  run.page.on('response', onResponse);
   try {
-    const response = await bounded(
-      run.page.goto(`${run.options.origin}${LOANS_PATH}`, { waitUntil: 'domcontentloaded', timeout }),
-      timeout + 1000,
+    void run.page.goto(`${run.options.origin}${LOANS_PATH}`, { waitUntil: 'domcontentloaded', timeout }).then(
+      response => {
+        if (response && navigation.status === null) navigation.status = response.status();
+        navigation.outcome = response ? 'loaded' : 'empty';
+      },
+      (error: unknown) => {
+        navigation.outcome = error instanceof Error && error.name === 'TimeoutError' ? 'timed-out' : 'failed';
+      },
     );
-    if (!response) return fail('loans-navigation-rejected');
-    status = response.status();
-  } catch {
-    return fail(left(run) <= 0 ? 'budget-exhausted' : 'loans-navigation-failed');
+    while (navigation.status === null) {
+      if (navigation.outcome === 'empty') return fail('loans-navigation-rejected');
+      if (navigation.outcome !== 'pending' || Date.now() >= until)
+        return fail(left(run) <= 0 ? 'budget-exhausted' : 'loans-navigation-failed');
+      await pause(run);
+    }
+    // A revalidated copy of the same page is as good as a fresh one.
+    const { status } = navigation;
+    if (!((status >= 200 && status < 300) || status === 304)) return fail('loans-navigation-rejected');
+    return await findLoansDocument(run, navigation);
+  } finally {
+    run.page.off('response', onResponse);
   }
-  // A revalidated copy of the same page is as good as a fresh one.
-  if (!((status >= 200 && status < 300) || status === 304)) return fail('loans-navigation-rejected');
-  if (!onLoansPage(run)) return fail('loans-navigation-redirected');
-  return findLoansDocument(run);
 }
 
 async function frameName(frame: Frame): Promise<string | null> {
@@ -193,13 +250,8 @@ async function frameName(frame: Frame): Promise<string | null> {
   }
 }
 async function popupFrames(run: Run): Promise<Frame[]> {
-  const popups: Frame[] = [];
-  for (const frame of run.page.frames()) {
-    if (!frame.parentFrame()) continue;
-    const name = await call(run, frameName(frame)).catch(() => null);
-    if (name === POPUP_NAME) popups.push(frame);
-  }
-  return popups;
+  const named = await scan(run, frame => (frame.parentFrame() ? frameName(frame) : Promise.resolve(null)));
+  return named.filter(answer => answer.value === POPUP_NAME).map(answer => answer.frame);
 }
 
 type SchedulePage = { ok: true; frame: Frame; raw: RawGridDocument } | { ok: false; reason: MizrahiLoanScheduleReason };
@@ -221,7 +273,9 @@ async function waitSchedulePage(run: Run, loanNumber: string, expectedFirst: num
       const address = checkMizrahiScheduleUrl(popups[0].url(), run.options.origin, loanNumber);
       const raw = address
         ? null
-        : await call(run, popups[0].evaluate(extractMizrahiGridDocument, MIZRAHI_SCHEDULE_SPEC)).catch(() => null);
+        : await look(run, () => popups[0].evaluate(extractMizrahiGridDocument, MIZRAHI_SCHEDULE_SPEC)).catch(
+            () => null,
+          );
       if (address) {
         reason = address;
         final = address === 'schedule-popup-loan-mismatch';
@@ -255,8 +309,7 @@ async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise
   if (left(run) <= 0) return fail('budget-exhausted');
   let clicked: 'clicked' | 'row-missing' | 'link-missing';
   try {
-    clicked = await call(
-      run,
+    clicked = await call(run, () =>
       frame.evaluate(clickMizrahiScheduleLink, {
         tableId: MIZRAHI_LOANS_SPEC.tableId,
         loanNumber,
@@ -283,7 +336,7 @@ async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise
     if (got.raw.nextControls === 0) return fail('schedule-last-balance-not-zero');
     if (pages.length >= MAX_PAGES) return fail('schedule-too-many-pages');
     if (left(run) <= 0) return fail('budget-exhausted');
-    const next = await call(run, got.frame.evaluate(clickMizrahiGridNext, MIZRAHI_SCHEDULE_SPEC.tableId)).catch(
+    const next = await call(run, () => got.frame.evaluate(clickMizrahiGridNext, MIZRAHI_SCHEDULE_SPEC.tableId)).catch(
       () => null,
     );
     if (next !== 'clicked') return fail('schedule-paging-failed');
@@ -344,6 +397,7 @@ async function collect(run: Run, state: State): Promise<void> {
         if (!target) {
           const again = await openLoansPage(run);
           if (!again.ok) {
+            debug('loans page for schedule %d: %s', i + 1, again.reason);
             if (again.reason === 'budget-exhausted') schedule = unavailableMizrahiSchedule('budget-exhausted');
           } else if (again.loans.some(loan => loan.loanNumber === row.loanNumber)) target = again.frame;
           else schedule = unavailableMizrahiSchedule('schedule-loan-row-missing');
@@ -372,7 +426,7 @@ export async function readMizrahiLoans(
     // The backstop: should a call into the page hang past every bound, what
     // was read by then is returned and the rest stays 'budget-exhausted'.
     const backstop = new Promise<void>(resolve => {
-      timer = setTimeout(resolve, options.budgetMs + 5000);
+      timer = setTimeout(resolve, options.budgetMs + options.backstopMs);
     });
     const work = collect({ page, options, deadline: Date.now() + options.budgetMs }, state).catch(() => {
       if (!state.closed && state.result.status !== 'reported') state.result = unavailableLoans('read-failed');

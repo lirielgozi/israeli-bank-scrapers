@@ -9,7 +9,13 @@ import {
   serveFixtures,
 } from '../tests/fixture-browser';
 import * as f from './fixtures/mizrahi-loans';
-import { MIZRAHI_SCHEDULE_SPEC, clickMizrahiScheduleLink } from './mizrahi-loans';
+import {
+  MIZRAHI_SCHEDULE_SPEC,
+  type RawGridDocument,
+  clickMizrahiGridNext,
+  clickMizrahiScheduleLink,
+  parseMizrahiAgorot,
+} from './mizrahi-loans';
 import { type MizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
 
 // The navigation, against a synthetic copy of the portal's frames that the test
@@ -24,6 +30,7 @@ const timing: Partial<MizrahiLoansOptions> = {
   stepMs: 1500,
   pollMs: 20,
   settleMs: 100,
+  scanMs: 150,
 };
 
 interface Routes {
@@ -50,12 +57,15 @@ const defaults: Routes = {
 let browser: Browser;
 let page: Page;
 let site: FixtureSite;
-beforeAll(async () => {
-  browser = await launchFixtureBrowser();
-});
-afterAll(async () => {
-  await closeFixtureBrowser(browser);
-});
+// Every group of tests has a browser of its own, so no browser lives long.
+function withBrowser(): void {
+  beforeAll(async () => {
+    browser = await launchFixtureBrowser();
+  });
+  afterAll(async () => {
+    await closeFixtureBrowser(browser);
+  });
+}
 afterEach(async () => {
   if (page && !page.isClosed()) await page.close();
 });
@@ -82,7 +92,66 @@ const schedules = (result: Awaited<ReturnType<typeof read>>) =>
     ? result.loans.map(loan => (loan.schedule.status === 'reported' ? 'reported' : loan.schedule.reason))
     : [result.reason];
 
+const unavailable = (code: string) => ({ source: 'mizrahi-shekel-loans', status: 'unavailable', reason: code });
+// The three sums of some payments, written as the bank writes its totals.
+const ownTotals = (rows: f.FixturePayment[]) => {
+  const sum = (key: 'principal' | 'interest' | 'total') =>
+    f.money(rows.reduce((agorot, row) => agorot + (parseMizrahiAgorot(row[key]) ?? NaN), 0));
+  return { principal: sum('principal'), interest: sum('interest'), payments: sum('total') };
+};
+
+// The real page, with seams on the calls the reader makes into it. A call into
+// a frame can be let through, failed, left without an answer, or followed by
+// something once it has answered.
+interface Seam {
+  evaluate?: (fn: unknown, argument: unknown) => 'fail' | 'hang' | ((answer: unknown) => void) | undefined;
+  frameElement?: () => void;
+  frames?: () => void;
+}
+function seamed(seam: Seam): Page {
+  const through = <T extends object>(target: T, override: (key: string | symbol) => unknown): T =>
+    new Proxy(target, {
+      get(inner, key) {
+        const replaced = override(key);
+        if (replaced) return replaced;
+        const value: unknown = Reflect.get(inner, key);
+        return typeof value === 'function' ? (value.bind(inner) as unknown) : value;
+      },
+    });
+  const real = page;
+  return through(real, key =>
+    key === 'frames'
+      ? () => {
+          seam.frames?.();
+          return real.frames().map(frame =>
+            through(frame, inner => {
+              if (inner === 'frameElement')
+                return () => {
+                  seam.frameElement?.();
+                  return frame.frameElement();
+                };
+              if (inner !== 'evaluate') return null;
+              return (fn: never, argument: never) => {
+                const verdict = seam.evaluate?.(fn, argument);
+                if (verdict === 'fail') return Promise.reject(new Error('detached'));
+                if (verdict === 'hang') return new Promise(() => undefined);
+                const answered = frame.evaluate(fn, argument);
+                return verdict
+                  ? answered.then((answer: unknown) => {
+                      verdict(answer);
+                      return answer;
+                    })
+                  : answered;
+              };
+            }),
+          );
+        }
+      : null,
+  );
+}
+
 describe('loans with their schedules', () => {
+  withBrowser();
   test('two loans, one with a two-page schedule, each from a freshly loaded page', async () => {
     await open();
     const result = await read();
@@ -144,6 +213,17 @@ describe('loans with their schedules', () => {
     expect(schedules(await read())).toEqual(['reported', 'reported']);
     expect(posts).toBe(1);
   });
+  test('a frame beside the loans that never loads costs nothing: the page is not waited for as a whole', async () => {
+    await open({
+      top: () => f.portalTopHtml({ extra: '<iframe src="/slow-frame"></iframe>' }),
+      other: path => (path === '/slow-frame' ? HANG : null),
+    });
+    const started = Date.now();
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    // Two loads of the page. Waiting for all its frames would cost a whole step each.
+    expect(Date.now() - started).toBeLessThan(1400);
+    expect(requestsFor('/slow-frame')).toHaveLength(2);
+  });
   test('the bank stating no loans is a reported, empty list', async () => {
     await open({ loans: () => f.loansHtml({ rows: [], total: '₪ 0.00' }) });
     expect(await read()).toEqual({
@@ -181,11 +261,11 @@ describe('loans with their schedules', () => {
 });
 
 describe('the loans list is unavailable, with its reason', () => {
+  withBrowser();
   const reason = async (overrides: Partial<MizrahiLoansOptions> = {}) => {
     const result = await read(overrides);
     return result.status === 'unavailable' ? result : 'reported';
   };
-  const unavailable = (code: string) => ({ source: 'mizrahi-shekel-loans', status: 'unavailable', reason: code });
   test('loans-origin-unexpected: the session is not on the bank application, and nothing is requested', async () => {
     await open();
     await page.goto('about:blank');
@@ -249,6 +329,9 @@ describe('the loans list is unavailable, with its reason', () => {
       url: () => `${FIXTURE_ORIGIN}/start`,
       goto: () => new Promise(() => undefined),
       frames: () => [],
+      mainFrame: () => null,
+      on: () => undefined,
+      off: () => undefined,
     } as unknown as Page;
     const started = Date.now();
     const result = await readMizrahiLoans(stuck, { ...timing, budgetMs: 200 });
@@ -281,6 +364,7 @@ describe('the loans list is unavailable, with its reason', () => {
 });
 
 describe('one schedule is unavailable, the list and the other schedule are not', () => {
+  withBrowser();
   const onlyFor = (loan: string, open: string) =>
     `if (number !== '${loan}') { ${f.OPEN_SCHEDULE_POPUP} return; } ${open}`;
   const forA = async (overrides: Partial<Routes>, options: Partial<MizrahiLoansOptions> = {}) => {
@@ -375,38 +459,190 @@ describe('one schedule is unavailable, the list and the other schedule are not',
   });
 });
 
-describe('a call into the page fails', () => {
-  // The real page, with one kind of call into its frames made to fail.
-  const failing = (fails: (fn: unknown, argument: unknown) => boolean): Page => {
-    const through = <T extends object>(target: T, override: (key: string | symbol) => unknown): T =>
-      new Proxy(target, {
-        get(inner, key) {
-          const replaced = override(key);
-          if (replaced) return replaced;
-          const value: unknown = Reflect.get(inner, key);
-          return typeof value === 'function' ? (value.bind(inner) as unknown) : value;
-        },
-      });
-    return through(page, key =>
-      key === 'frames'
-        ? () =>
-            page
-              .frames()
-              .map(frame =>
-                through(frame, inner =>
-                  inner === 'evaluate'
-                    ? (fn: never, argument: never) =>
-                        fails(fn, argument) ? Promise.reject(new Error('detached')) : frame.evaluate(fn, argument)
-                    : null,
-                ),
-              )
-        : null,
-    );
+describe('a schedule is whole or it is unavailable', () => {
+  withBrowser();
+  const forA = async (schedule: Routes['schedule']) => {
+    await open({ schedule: (loan, method) => (loan === A ? schedule(loan, method) : f.scheduleHtml()) });
+    const result = await read();
+    if (result.status !== 'reported') throw new Error('unavailable');
+    expect(result.loans[1].schedule.status).toBe('reported');
+    expect(result.loans[0].schedule.status).toBe('unavailable');
+    expect(result.loans[0].schedule).not.toHaveProperty('payments');
+    return schedules(result)[0];
   };
+  // Page 1 of 60 payments, and page 2, each stating its own three sums.
+  const ownOne = { ...pageOne, totals: ownTotals(f.SCHEDULE_A.slice(0, 50)) };
+  const ownTwo = { ...pageTwo, totals: ownTotals(f.SCHEDULE_A.slice(50)) };
+  test('totals stated per page: the first page is never reported as the schedule', async () => {
+    // The grid swaps its rows in place and the stated totals stay those of page 1.
+    const swapping = f.scheduleHtml({ ...ownOne, extra: f.swappingPagerScript([rowsOne, rowsTwo]) });
+    expect(await forA(() => swapping)).toBe('schedule-principal-total-mismatch');
+    await page.close();
+    // The document reloads for page 2 and states that page's own sums.
+    let posts = 0;
+    expect(
+      await forA((_, method) => {
+        if (method === 'POST') posts += 1;
+        return f.scheduleHtml(posts ? ownTwo : { ...ownOne, next: 'type="submit"' });
+      }),
+    ).toBe('schedule-totals-changed');
+    expect(posts).toBe(1);
+    await page.close();
+    // The first page with nothing that says it continues.
+    expect(await forA(() => f.scheduleHtml({ ...ownOne, pager: false }))).toBe('schedule-last-balance-not-zero');
+    await page.close();
+    // The first page with a pager that leads nowhere.
+    expect(await forA(() => f.scheduleHtml(ownOne))).toBe('schedule-paging-failed');
+  });
+  test('the "next" still offered on the last page is not clicked once the balance is zero', async () => {
+    let posts = 0;
+    await open({
+      schedule: (loan, method) => {
+        if (loan !== A) return f.scheduleHtml();
+        if (method === 'POST') posts += 1;
+        return f.scheduleHtml(posts ? { ...pageTwo, next: 'type="submit"' } : { ...pageOne, next: 'type="submit"' });
+      },
+    });
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(posts).toBe(1);
+  });
+
+  const [one, two, three] = f.SCHEDULE_B;
+  const first = (overrides: Partial<f.FixturePayment>): Partial<f.SchedulePage> => ({
+    rows: [{ ...one, ...overrides }, two, three].map(f.paymentCells),
+  });
+  const totals = (overrides: Partial<f.SchedulePage['totals']>): Partial<f.SchedulePage> => ({
+    totals: { ...f.SCHEDULE_B_TOTALS, ...overrides },
+  });
+  const documents: Array<[string, Partial<f.SchedulePage>]> = [
+    ['schedule-title-mismatch', { title: 'פירוט הלוואה' }],
+    ['schedule-grid-missing', { table: false }],
+    ['schedule-headers-mismatch', { headers: f.SCHEDULE_HEADERS.slice(1) }],
+    ['schedule-unknown-row', { bodyExtra: '<tr class="rgFooter"><td>1</td><td>2</td></tr>' }],
+    ['schedule-no-rows', { rows: [] }],
+    ['schedule-row-shape-mismatch', { rows: [f.paymentCells(one).slice(0, 5)] }],
+    ['schedule-row-number-invalid', first({ number: 'א' })],
+    ['schedule-numbering-gap', first({ number: '2' })],
+    ['schedule-row-date-invalid', first({ date: '15/10/2026' })],
+    ['schedule-dates-not-increasing', first({ date: '15/12/26' })],
+    ['schedule-row-amount-invalid', first({ balance: '' })],
+    ['schedule-row-sum-mismatch', first({ total: '1,030.01' })],
+    ['schedule-balance-increasing', first({ balance: '999.99' })],
+    ['schedule-totals-invalid', totals({ interest: null })],
+    ['schedule-last-balance-not-zero', { rows: [one, two, { ...three, balance: '777.77' }].map(f.paymentCells) }],
+    ['schedule-principal-total-mismatch', totals({ principal: '3,000.01' })],
+    ['schedule-interest-total-mismatch', totals({ interest: '60.01' })],
+    ['schedule-payments-total-mismatch', totals({ payments: '3,059.99' })],
+  ];
+  test.each(documents)('%s comes through the reader', async (reason, schedule) => {
+    expect(await forA(() => f.scheduleHtml(schedule))).toBe(reason);
+  });
+});
+
+describe('the time budget holds', () => {
+  withBrowser();
+  test('a call into the page that never answers costs the budget and no more', async () => {
+    await open();
+    const started = Date.now();
+    // A look is allowed far longer than there is time left: the budget ends it.
+    const options = { ...timing, budgetMs: 600, scanMs: 4000 };
+    const result = await readMizrahiLoans(seamed({ evaluate: () => 'hang' }), options);
+    expect(result).toEqual(unavailable('budget-exhausted'));
+    // The backstop, five seconds later, is not what ends this.
+    expect(Date.now() - started).toBeLessThan(2500);
+  });
+  test('a click that never answers costs the budget and no more, and the list stands', async () => {
+    await open();
+    const started = Date.now();
+    const result = await readMizrahiLoans(
+      seamed({ evaluate: fn => (fn === clickMizrahiScheduleLink ? 'hang' : undefined) }),
+      { ...timing, budgetMs: 1500 },
+    );
+    expect(schedules(result)).toEqual(['schedule-click-failed', 'budget-exhausted']);
+    expect(Date.now() - started).toBeLessThan(3500);
+  });
+  test('the backstop returns what there is when something sleeps through the budget', async () => {
+    await open();
+    const started = Date.now();
+    // One poll sleeps far past the budget. Only the backstop can come back in time.
+    const result = await read({ budgetMs: 150, pollMs: 4000, backstopMs: 200 });
+    expect(result).toEqual(unavailable('budget-exhausted'));
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  describe('nothing is clicked once the time is up', () => {
+    // A clock the test can push past the deadline at a chosen moment.
+    let late = 0;
+    let clock: jest.SpyInstance;
+    beforeEach(() => {
+      late = 0;
+      const now = Date.now.bind(Date);
+      clock = jest.spyOn(Date, 'now').mockImplementation(() => now() + late);
+    });
+    afterEach(() => clock.mockRestore());
+    test('no schedule link, when the time runs out after the list was read', async () => {
+      await open();
+      const calls: unknown[] = [];
+      const result = await readMizrahiLoans(
+        seamed({
+          evaluate: fn => void calls.push(fn),
+          // The look for an open popup comes right before the click.
+          frameElement: () => {
+            late = 3600000;
+          },
+        }),
+        timing,
+      );
+      expect(schedules(result)).toEqual(['budget-exhausted', 'budget-exhausted']);
+      expect(calls).not.toContain(clickMizrahiScheduleLink);
+      expect(requestsFor(SCHEDULE_PATH)).toHaveLength(0);
+    });
+    test('no pager, when the time runs out after a page was read', async () => {
+      await open();
+      const calls: unknown[] = [];
+      const result = await readMizrahiLoans(
+        seamed({
+          evaluate: (fn, argument) => {
+            calls.push(fn);
+            if (argument !== MIZRAHI_SCHEDULE_SPEC) return undefined;
+            return answer => {
+              if ((answer as RawGridDocument).readyState === 'complete') late = 3600000;
+            };
+          },
+        }),
+        timing,
+      );
+      expect(schedules(result)).toEqual(['budget-exhausted', 'budget-exhausted']);
+      expect(calls).toContain(clickMizrahiScheduleLink);
+      expect(calls).not.toContain(clickMizrahiGridNext);
+    });
+  });
+});
+
+describe('a call into the page fails', () => {
+  withBrowser();
+  test('read-failed: an unexpected error in one schedule stays with the schedules, the list stands', async () => {
+    await open();
+    let clicked = false;
+    const result = await readMizrahiLoans(
+      seamed({
+        evaluate: fn => {
+          if (fn === clickMizrahiScheduleLink) clicked = true;
+          return undefined;
+        },
+        frames: () => {
+          if (clicked) throw new Error('closed');
+        },
+      }),
+      timing,
+    );
+    expect(result.status === 'reported' && result.loans.map(loan => loan.loanNumber)).toEqual([A, B]);
+    expect(schedules(result)).toEqual(['read-failed', 'read-failed']);
+  });
   test('schedule-click-failed: the list stands, no schedule is guessed', async () => {
     await open();
     const result = await readMizrahiLoans(
-      failing(fn => fn === clickMizrahiScheduleLink),
+      seamed({ evaluate: fn => (fn === clickMizrahiScheduleLink ? 'fail' : undefined) }),
       timing,
     );
     expect(schedules(result)).toEqual(['schedule-click-failed', 'schedule-click-failed']);
@@ -415,7 +651,7 @@ describe('a call into the page fails', () => {
   test('schedule-popup-unreadable: the popup opens and cannot be read', async () => {
     await open();
     const result = await readMizrahiLoans(
-      failing((_, argument) => argument === MIZRAHI_SCHEDULE_SPEC),
+      seamed({ evaluate: (_, argument) => (argument === MIZRAHI_SCHEDULE_SPEC ? 'fail' : undefined) }),
       { ...timing, stepMs: 400 },
     );
     expect(schedules(result)).toEqual(['schedule-popup-unreadable', 'schedule-popup-unreadable']);
@@ -424,6 +660,7 @@ describe('a call into the page fails', () => {
 });
 
 describe('a later schedule is unavailable', () => {
+  withBrowser();
   test('schedule-link-missing: the row has no schedule link, and nothing is clicked for it', async () => {
     await open({
       loans: () =>
