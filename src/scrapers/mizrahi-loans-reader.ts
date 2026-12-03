@@ -1,0 +1,383 @@
+import type { Frame, Page } from 'puppeteer';
+import { getDebug } from '../helpers/debug';
+import type {
+  MizrahiLoan,
+  MizrahiLoanSchedule,
+  MizrahiLoanScheduleReason,
+  MizrahiLoans,
+  MizrahiLoansReason,
+} from '../mizrahi-products';
+import {
+  MIZRAHI_LOANS_SPEC,
+  MIZRAHI_SCHEDULE_LINK,
+  MIZRAHI_SCHEDULE_SPEC,
+  type MizrahiLoanRow,
+  type RawGridDocument,
+  checkMizrahiScheduleUrl,
+  clickMizrahiGridNext,
+  clickMizrahiScheduleLink,
+  evaluateMizrahiSchedule,
+  extractMizrahiGridDocument,
+  firstMizrahiPaymentNumber,
+  isMizrahiLoansDocument,
+  parseMizrahiLoansDocument,
+  unavailableMizrahiSchedule,
+} from './mizrahi-loans';
+
+// Navigation only. What a document holds and whether it is valid is decided in
+// mizrahi-loans.ts. Reason codes and counts are logged, values never.
+const debug = getDebug('mizrahi-loans');
+
+export const MIZRAHI_APP_ORIGIN = 'https://mto.mizrahi-tefahot.co.il';
+const LOANS_PATH = '/OnlineApp/mashkanta/legacy/legacy-Loan-P060';
+const POPUP_NAME = 'sharedPopup';
+const MAX_LOANS = 12;
+const MAX_PAGES = 12;
+
+export interface MizrahiLoansOptions {
+  origin: string;
+  // The whole component: the loans list and every schedule.
+  budgetMs: number;
+  // One navigation, or one wait for a document to show up.
+  stepMs: number;
+  pollMs: number;
+  // How long a verdict on a loaded document must hold before it is final.
+  settleMs: number;
+}
+const DEFAULTS: MizrahiLoansOptions = {
+  origin: MIZRAHI_APP_ORIGIN,
+  budgetMs: 60000,
+  stepMs: 15000,
+  pollMs: 200,
+  settleMs: 3000,
+};
+
+interface Run {
+  page: Page;
+  options: MizrahiLoansOptions;
+  deadline: number;
+}
+const left = (run: Run) => run.deadline - Date.now();
+const pause = (run: Run) => new Promise<void>(resolve => setTimeout(resolve, Math.max(1, run.options.pollMs)));
+function bounded<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out')), Math.max(1, ms));
+    work.then(
+      value => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error('failed'));
+      },
+    );
+  });
+}
+// No call into the page may outlive the budget.
+const call = <T>(run: Run, work: Promise<T>) => bounded(work, Math.min(5000, left(run)));
+const originOf = (url: string): string => {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+};
+const onLoansPage = (run: Run): boolean => {
+  try {
+    const url = new URL(run.page.url());
+    return url.origin === run.options.origin && url.pathname === LOANS_PATH;
+  } catch {
+    return false;
+  }
+};
+
+// True once the same verdict has been handed in for the whole settle time.
+// Null, or a different verdict, starts the wait again.
+function settler(settleMs: number): (verdict: string | null) => boolean {
+  let held: string | null = null;
+  let since = 0;
+  return verdict => {
+    if (verdict !== held) {
+      held = verdict;
+      since = Date.now();
+    }
+    return verdict !== null && Date.now() - since >= settleMs;
+  };
+}
+
+const unavailableLoans = (reason: MizrahiLoansReason): MizrahiLoans => ({
+  source: 'mizrahi-shekel-loans',
+  status: 'unavailable',
+  reason,
+});
+
+type Opened =
+  | { ok: true; frame: Frame; bankAsOf: string; total: number; loans: MizrahiLoanRow[] }
+  | { ok: false; reason: MizrahiLoansReason };
+
+// Exactly one frame may hold the loans document. A list with loans is taken at
+// once. Anything else on a loaded document, a stated "no loans" included, has
+// to hold for the settle time first, so a page still filling is not believed.
+async function findLoansDocument(run: Run): Promise<Opened> {
+  const cut = left(run) < run.options.stepMs;
+  const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
+  let reason: MizrahiLoansReason = 'loans-frame-missing';
+  const settled = settler(run.options.settleMs);
+  for (;;) {
+    const found: Array<{ frame: Frame; raw: RawGridDocument }> = [];
+    for (const frame of run.page.frames()) {
+      const raw = await call(run, frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)).catch(() => null);
+      if (raw && isMizrahiLoansDocument(raw)) found.push({ frame, raw });
+    }
+    let verdict: Opened | null = null;
+    if (found.length > 1) reason = 'two-frames-matched';
+    else if (!found.length) reason = onLoansPage(run) ? 'loans-frame-missing' : 'loans-navigation-redirected';
+    else if (originOf(found[0].frame.url()) !== run.options.origin) reason = 'loans-frame-foreign-origin';
+    else {
+      const parsed = parseMizrahiLoansDocument(found[0].raw);
+      if (parsed.ok) {
+        verdict = {
+          ok: true,
+          frame: found[0].frame,
+          bankAsOf: parsed.bankAsOf,
+          total: parsed.total,
+          loans: parsed.loans,
+        };
+        if (parsed.loans.length) return verdict;
+        reason = 'loans-empty-unverified';
+      } else {
+        reason = parsed.reason;
+        if (reason !== 'loans-document-not-ready') verdict = { ok: false, reason };
+      }
+    }
+    if (settled(verdict ? reason : null) && verdict) return verdict;
+    if (Date.now() >= until) break;
+    await pause(run);
+  }
+  return { ok: false, reason: cut ? 'budget-exhausted' : reason };
+}
+
+// The route that was observed is the page's own address. How an automated
+// session reaches it is not verified: every way this can go wrong has a reason.
+async function openLoansPage(run: Run): Promise<Opened> {
+  const fail = (reason: MizrahiLoansReason): Opened => ({ ok: false, reason });
+  if (originOf(run.page.url()) !== run.options.origin) return fail('loans-origin-unexpected');
+  if (left(run) <= 0) return fail('budget-exhausted');
+  const timeout = Math.min(run.options.stepMs, left(run));
+  let status: number;
+  try {
+    const response = await bounded(
+      run.page.goto(`${run.options.origin}${LOANS_PATH}`, { waitUntil: 'domcontentloaded', timeout }),
+      timeout + 1000,
+    );
+    if (!response) return fail('loans-navigation-rejected');
+    status = response.status();
+  } catch {
+    return fail(left(run) <= 0 ? 'budget-exhausted' : 'loans-navigation-failed');
+  }
+  // A revalidated copy of the same page is as good as a fresh one.
+  if (!((status >= 200 && status < 300) || status === 304)) return fail('loans-navigation-rejected');
+  if (!onLoansPage(run)) return fail('loans-navigation-redirected');
+  return findLoansDocument(run);
+}
+
+async function frameName(frame: Frame): Promise<string | null> {
+  const element = await frame.frameElement();
+  if (!element) return null;
+  try {
+    return await element.evaluate(e => e.getAttribute('name'));
+  } finally {
+    await element.dispose().catch(() => undefined);
+  }
+}
+async function popupFrames(run: Run): Promise<Frame[]> {
+  const popups: Frame[] = [];
+  for (const frame of run.page.frames()) {
+    if (!frame.parentFrame()) continue;
+    const name = await call(run, frameName(frame)).catch(() => null);
+    if (name === POPUP_NAME) popups.push(frame);
+  }
+  return popups;
+}
+
+type SchedulePage = { ok: true; frame: Frame; raw: RawGridDocument } | { ok: false; reason: MizrahiLoanScheduleReason };
+
+// The first page is any loaded schedule document of this loan. A later page is
+// the same grid once it shows the payment that follows the last one read.
+async function waitSchedulePage(run: Run, loanNumber: string, expectedFirst: number | null): Promise<SchedulePage> {
+  const cut = left(run) < run.options.stepMs;
+  const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
+  let reason: MizrahiLoanScheduleReason = 'schedule-popup-missing';
+  const settled = settler(run.options.settleMs);
+  for (;;) {
+    const popups = await popupFrames(run);
+    let final = false;
+    if (popups.length > 1) reason = 'two-frames-matched';
+    else if (!popups.length) reason = 'schedule-popup-missing';
+    else if (popups[0].parentFrame() !== run.page.mainFrame()) reason = 'schedule-popup-misplaced';
+    else {
+      const address = checkMizrahiScheduleUrl(popups[0].url(), run.options.origin, loanNumber);
+      const raw = address
+        ? null
+        : await call(run, popups[0].evaluate(extractMizrahiGridDocument, MIZRAHI_SCHEDULE_SPEC)).catch(() => null);
+      if (address) {
+        reason = address;
+        final = address === 'schedule-popup-loan-mismatch';
+      } else if (!raw) reason = 'schedule-popup-unreadable';
+      else if (raw.readyState !== 'complete') reason = 'schedule-document-not-ready';
+      else if (expectedFirst !== null) {
+        if (firstMizrahiPaymentNumber(raw) === expectedFirst) return { ok: true, frame: popups[0], raw };
+        reason = 'schedule-paging-failed';
+      } else {
+        const first = evaluateMizrahiSchedule([raw]);
+        if (first.status !== 'unavailable') return { ok: true, frame: popups[0], raw };
+        reason = first.reason;
+        final = true;
+      }
+    }
+    if (settled(final ? reason : null)) return { ok: false, reason };
+    if (Date.now() >= until) break;
+    await pause(run);
+  }
+  return { ok: false, reason: cut ? 'budget-exhausted' : reason };
+}
+
+// One loan, on a loans page nothing was clicked on yet. The popup is never
+// closed here: how it closes was not observed, so the caller starts each loan
+// from a freshly loaded page instead.
+async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise<MizrahiLoanSchedule> {
+  const fail = unavailableMizrahiSchedule;
+  if ((await popupFrames(run)).length) return fail('schedule-popup-preexisting');
+  // A call sent to the page is carried out even when its answer is no longer
+  // waited for, so nothing is clicked once the time is up.
+  if (left(run) <= 0) return fail('budget-exhausted');
+  let clicked: 'clicked' | 'row-missing' | 'link-missing';
+  try {
+    clicked = await call(
+      run,
+      frame.evaluate(clickMizrahiScheduleLink, {
+        tableId: MIZRAHI_LOANS_SPEC.tableId,
+        loanNumber,
+        linkText: MIZRAHI_SCHEDULE_LINK,
+      }),
+    );
+  } catch {
+    return fail('schedule-click-failed');
+  }
+  if (clicked === 'row-missing') return fail('schedule-loan-row-missing');
+  if (clicked === 'link-missing') return fail('schedule-link-missing');
+  const pages: RawGridDocument[] = [];
+  let expectedFirst: number | null = null;
+  for (;;) {
+    const got = await waitSchedulePage(run, loanNumber, expectedFirst);
+    if (!got.ok) return fail(got.reason);
+    pages.push(got.raw);
+    const result = evaluateMizrahiSchedule(pages);
+    if (result.status !== 'incomplete') return result;
+    if (pages.length >= MAX_PAGES) return fail('schedule-too-many-pages');
+    if (left(run) <= 0) return fail('budget-exhausted');
+    const next = await call(run, got.frame.evaluate(clickMizrahiGridNext, MIZRAHI_SCHEDULE_SPEC.tableId)).catch(
+      () => null,
+    );
+    if (next !== 'clicked') return fail('schedule-paging-failed');
+    expectedFirst = result.nextPaymentNumber;
+  }
+}
+
+interface State {
+  closed: boolean;
+  result: MizrahiLoans;
+}
+
+async function collect(run: Run, state: State): Promise<void> {
+  const opened = await openLoansPage(run);
+  if (state.closed) return;
+  if (!opened.ok) {
+    state.result = unavailableLoans(opened.reason);
+    return;
+  }
+  const loans: MizrahiLoan[] = opened.loans.map(row => ({
+    loanNumber: row.loanNumber,
+    type: row.type,
+    purpose: row.purpose,
+    valueDate: row.valueDate,
+    endDate: row.endDate,
+    totalRatePercent: row.totalRatePercent,
+    baseRateName: row.baseRateName,
+    linkage: row.linkage,
+    originalAmount: row.originalAmount,
+    revaluedBalance: row.revaluedBalance,
+    currency: 'ILS',
+    schedule: unavailableMizrahiSchedule('budget-exhausted'),
+  }));
+  state.result = {
+    source: 'mizrahi-shekel-loans',
+    status: 'reported',
+    reason: null,
+    accountBinding: null,
+    bankAsOf: opened.bankAsOf,
+    total: opened.total,
+    totalLabel: 'סך יתרה משוערכת',
+    loans,
+  };
+  debug('loans reported: %d', loans.length);
+  // A failed schedule never fails the list or another loan's schedule.
+  let frame: Frame | null = opened.frame;
+  for (let i = 0; i < loans.length; i += 1) {
+    const row = opened.loans[i];
+    let schedule: MizrahiLoanSchedule;
+    if (i >= MAX_LOANS) schedule = unavailableMizrahiSchedule('schedule-loan-cap');
+    else if (row.scheduleLinks !== 1) schedule = unavailableMizrahiSchedule('schedule-link-missing');
+    else if (left(run) <= 0) schedule = unavailableMizrahiSchedule('budget-exhausted');
+    else {
+      try {
+        let target = frame;
+        frame = null;
+        schedule = unavailableMizrahiSchedule('schedule-loans-page-unavailable');
+        if (!target) {
+          const again = await openLoansPage(run);
+          if (!again.ok) {
+            if (again.reason === 'budget-exhausted') schedule = unavailableMizrahiSchedule('budget-exhausted');
+          } else if (again.loans.some(loan => loan.loanNumber === row.loanNumber)) target = again.frame;
+          else schedule = unavailableMizrahiSchedule('schedule-loan-row-missing');
+        }
+        if (target) schedule = await readSchedule(run, target, row.loanNumber);
+      } catch {
+        schedule = unavailableMizrahiSchedule('read-failed');
+      }
+    }
+    if (state.closed) return;
+    loans[i].schedule = schedule;
+    debug('schedule %d of %d: %s', i + 1, loans.length, schedule.status === 'reported' ? 'reported' : schedule.reason);
+  }
+}
+
+// Runs after every other read of the login and never throws: whatever happens
+// here, the transactions result is untouched and at most the budget is spent.
+export async function readMizrahiLoans(
+  page: Page,
+  overrides: Partial<MizrahiLoansOptions> = {},
+): Promise<MizrahiLoans> {
+  const options = { ...DEFAULTS, ...overrides };
+  const state: State = { closed: false, result: unavailableLoans('budget-exhausted') };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    // The backstop: should a call into the page hang past every bound, what
+    // was read by then is returned and the rest stays 'budget-exhausted'.
+    const backstop = new Promise<void>(resolve => {
+      timer = setTimeout(resolve, options.budgetMs + 5000);
+    });
+    const work = collect({ page, options, deadline: Date.now() + options.budgetMs }, state).catch(() => {
+      if (!state.closed && state.result.status !== 'reported') state.result = unavailableLoans('read-failed');
+    });
+    await Promise.race([work, backstop]);
+  } catch {
+    if (state.result.status !== 'reported') state.result = unavailableLoans('read-failed');
+  } finally {
+    state.closed = true;
+    if (timer) clearTimeout(timer);
+  }
+  if (state.result.status === 'unavailable') debug('loans unavailable: %s', state.result.reason);
+  return state.result;
+}
