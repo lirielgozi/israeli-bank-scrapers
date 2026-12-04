@@ -105,6 +105,11 @@ interface Run {
   // changes its address before it changes what it shows, so for a while after
   // a click the loans document already read may still be there.
   documents: Set<number>;
+  // The documents on the loans grid that were on screen right before the
+  // latest click on the loans link, by when each began. The page that was
+  // there may stay until the loans page comes, so they are not the answer to
+  // that click: they are waited past, never read and never refused.
+  shownBefore: Set<number>;
 }
 const left = (run: Run) => run.deadline - Date.now();
 const pause = (run: Run) =>
@@ -263,10 +268,29 @@ function isNewDocument(run: Run, raw: RawGridDocument): boolean {
   const began = beganAt(raw);
   return began !== null && !run.documents.has(began);
 }
+// Whether a document was on screen right before the latest click on the loans
+// link. One whose beginning cannot be read is never taken for one of them.
+function wasShownBefore(run: Run, raw: RawGridDocument): boolean {
+  const began = beganAt(raw);
+  return began !== null && run.shownBefore.has(began);
+}
+// Notes every document on the loans grid that is on screen now, by when it
+// began. Read only. A frame that does not answer is not noted, and a document
+// of it found later is judged like any other.
+async function noteShownBefore(run: Run): Promise<void> {
+  run.shownBefore.clear();
+  const seen = await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC));
+  for (const answer of seen) {
+    const began = isMizrahiLoansDocument(answer.value) ? beganAt(answer.value) : null;
+    if (began !== null) run.shownBefore.add(began);
+  }
+}
 
 // Called once the page's address is the loans route: leaving it is a redirect.
 // The bank's outage notice ends the look, whatever else the page shows. A loans
 // document already read is the page before, still shown, and is never read again.
+// A document that was on screen before the loans link was clicked is not there
+// yet as far as this look goes: it is waited past, within the step.
 // Exactly one frame may hold the loans document. A list with loans is taken at
 // once. Anything else on a loaded document, a stated "no loans" included, has
 // to hold for the settle time first, so a page still filling is not believed.
@@ -278,9 +302,11 @@ async function findLoansDocument(run: Run): Promise<Opened> {
   for (;;) {
     if (!onLoansPage(run)) return { ok: false, reason: redirected(run) };
     if (await siteUnavailable(run)) return { ok: false, reason: 'loans-site-unavailable' };
-    const all = (await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)))
+    const grids = (await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC)))
       .filter(answer => isMizrahiLoansDocument(answer.value))
       .map(answer => ({ frame: answer.frame, raw: answer.value }));
+    const waitedPast = grids.filter(answer => wasShownBefore(run, answer.raw));
+    const all = grids.filter(answer => !wasShownBefore(run, answer.raw));
     const found = all.filter(answer => isNewDocument(run, answer.raw));
     let verdict: Opened | null = null;
     if (found.length > 1) reason = 'two-frames-matched';
@@ -288,7 +314,7 @@ async function findLoansDocument(run: Run): Promise<Opened> {
       if (!onLoansPage(run)) return { ok: false, reason: redirected(run) };
       reason = all.some(answer => beganAt(answer.raw) === null)
         ? 'loans-document-unidentified'
-        : all.length
+        : all.length || waitedPast.length
           ? 'loans-document-stale'
           : 'loans-frame-missing';
     } else if (originOf(found[0].frame.url()) !== run.options.origin) reason = 'loans-frame-foreign-origin';
@@ -467,6 +493,7 @@ async function openLoansPage(run: Run): Promise<Opened> {
   const fail = (reason: MizrahiLoansReason): Opened => ({ ok: false, reason });
   if (originOf(run.page.url()) !== run.options.origin) return fail('loans-origin-unexpected');
   if (left(run) <= 0) return fail('budget-exhausted');
+  run.shownBefore.clear();
   if (appPath(run) === LOANS_PATH) {
     const leaving = await leaveLoansPage(run);
     if (leaving) return fail(leaving);
@@ -489,6 +516,7 @@ async function openLoansPage(run: Run): Promise<Opened> {
     const gone = await waitLoansDocumentGone(run);
     if (gone) return fail(gone);
   }
+  await noteShownBefore(run);
   const from = appPath(run);
   const clicked = await clickMenuLink(run, LOANS_LINK, LOANS_REASONS);
   if (clicked) return fail(clicked);
@@ -710,7 +738,7 @@ export async function readMizrahiLoans(
       timer = setTimeout(resolve, options.budgetMs + options.backstopMs);
     });
     const work = collect(
-      { page, options, deadline: Date.now() + options.budgetMs, halted, documents: new Set() },
+      { page, options, deadline: Date.now() + options.budgetMs, halted, documents: new Set(), shownBefore: new Set() },
       state,
     ).catch(() => {
       if (!state.closed && state.result.status !== 'reported') state.result = unavailableLoans('read-failed');

@@ -346,6 +346,8 @@ export interface AppShell {
   keepPopup: boolean;
   // Once the loans route was shown, what it shows is kept on every route after.
   holdLoans: boolean;
+  // Once the route with this path was shown, what it shows is kept on every route after.
+  holdFrom: string | null;
   // How long after a click the new route is shown.
   renderMs: number;
   // Script run after each route is shown, with `path` and `visits` in scope.
@@ -365,6 +367,7 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
     routes: {},
     keepPopup: false,
     holdLoans: false,
+    holdFrom: null,
     renderMs: 0,
     after: '',
     extra: '',
@@ -378,6 +381,7 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
     collapsed: o.collapsed,
     keepPopup: o.keepPopup,
     holdLoans: o.holdLoans,
+    holdFrom: o.holdFrom,
     renderMs: o.renderMs,
   };
   return `<!doctype html><html><head><meta charset="utf-8"><title>portal</title></head><body>
@@ -385,6 +389,7 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
 <script>(function () {
   var config = ${JSON.stringify(config)};
   var visits = 0;
+  var held = false;
   window.menuClicks = [];
   window.framesAtClick = [];
   function render() {
@@ -394,6 +399,8 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
     if (!config.keepPopup)
       document.querySelectorAll('.miz-status-notification-container').forEach(function (e) { e.remove(); });
     if (config.holdLoans && visits) return;
+    if (held) return;
+    if (path === config.holdFrom) held = true;
     var html = config.routes[path] || '';
     if (path === config.loansPath) {
       html = config.loans[Math.min(visits, config.loans.length - 1)];

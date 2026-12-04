@@ -386,6 +386,30 @@ describe('loans with their schedules', () => {
     // Not a whole step spent waiting for the sibling page to go.
     expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
   });
+  describe('the sibling page on the same grid stays until the loans page comes', () => {
+    const P513_DOC = '/Online/Loan/P513.aspx';
+    const sibling = (overrides: Partial<f.AppShell>): Partial<Routes> => ({
+      ...shell({ routes: { [LEAVE_PATH]: `<iframe src="${P513_DOC}"></iframe>` }, ...overrides }),
+      other: path => (path === P513_DOC ? f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) : null),
+    });
+    test('longer than the settle time: it is waited past, never refused, and both schedules are read', async () => {
+      // Each route shows 400 ms after its click, four times the settle time.
+      await open(sibling({ renderMs: 400 }));
+      expect(schedules(await read())).toEqual(['reported', 'reported']);
+      expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    });
+    test('for good: the next loan ends named within the step, nothing of the sibling page is read', async () => {
+      await open(sibling({ holdFrom: LEAVE_PATH }));
+      const started = Date.now();
+      const { result, lines } = await logged(() => read({ stepMs: 600 }));
+      expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+      expect(lines.join('\n')).toContain('loans page for schedule 2: loans-document-stale');
+      expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+      expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+      // About one step for the loans page, not the whole budget.
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+  });
   test('loans-document-stale: the loans list already read, shown again after the loans link, is never read twice', async () => {
     // The application keeps the list it showed. The look for it before the
     // loans link is clicked again does not see it, as when its frame does not
