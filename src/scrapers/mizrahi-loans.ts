@@ -41,6 +41,9 @@ export interface RawGridDocument {
   pagerRows: number;
   nextControls: number;
   labels: Record<string, string[]>;
+  // When the document itself began, read from the page and never written. Two
+  // reads with the same value are the same document, loaded once.
+  timeOrigin?: number;
 }
 
 export const MIZRAHI_LOANS_TITLE = 'פירוט הלוואות שקליות';
@@ -141,6 +144,7 @@ export function extractMizrahiGridDocument(spec: MizrahiGridSpec): RawGridDocume
       ? Array.from(table.querySelectorAll('.rgPageNext')).filter(e => !(e as HTMLInputElement).disabled).length
       : 0,
     labels,
+    timeOrigin: performance.timeOrigin,
   };
 }
 
@@ -183,6 +187,67 @@ export function clickMizrahiGridNext(tableId: string): 'clicked' | 'control-miss
   if (!controls.length) return 'control-missing';
   (controls[0] as HTMLElement).click();
   return 'clicked';
+}
+
+// A link of the application's side menu: where it leads, and its label.
+export interface MizrahiMenuLink {
+  path: string;
+  label: string;
+}
+export type MizrahiMenuLinkState = 'shown' | 'clicked' | 'hidden' | 'missing' | 'ambiguous';
+
+// IN PAGE (serialised, self-contained). Finds a side-menu link by where it leads
+// first: its resolved address must be exactly this path on the document's own
+// origin, opening in the same tab. Only a link on screen counts. When more than
+// one such link is on screen, the label picks between them, and it never picks a
+// link on its own. The one link found is clicked when asked, or nothing is.
+export function findMizrahiMenuLink(target: MizrahiMenuLink & { click: boolean }): MizrahiMenuLinkState {
+  const strip = (s: string | null) =>
+    (s || '')
+      .replace(/[؜‎‏‪-‮⁦-⁩]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  const leads = (a: HTMLAnchorElement) => {
+    if (a.target && a.target !== '_self') return false;
+    try {
+      const url = new URL(a.href, document.baseURI);
+      return url.origin === window.location.origin && url.pathname === target.path;
+    } catch {
+      return false;
+    }
+  };
+  const links = Array.from(document.querySelectorAll('a[href]')).filter(
+    (a): a is HTMLAnchorElement => a instanceof HTMLAnchorElement && leads(a),
+  );
+  if (!links.length) return 'missing';
+  const shown = links.filter(a => {
+    const box = a.getBoundingClientRect();
+    if (!a.isConnected || !box.width || !box.height) return false;
+    for (let e: Element | null = a; e; e = e.parentElement) {
+      const style = getComputedStyle(e);
+      if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+    }
+    return true;
+  });
+  if (!shown.length) return 'hidden';
+  const chosen = shown.length === 1 ? shown : shown.filter(a => strip(a.textContent) === target.label);
+  if (chosen.length !== 1) return 'ambiguous';
+  if (!target.click) return 'shown';
+  chosen[0].click();
+  return 'clicked';
+}
+
+// The bank's notice that the site is down, seen in the loans section during an
+// outage on 2026-12-04.
+export const MIZRAHI_SITE_UNAVAILABLE_TEXT = 'האתר אינו זמין כעת';
+
+// IN PAGE (serialised, self-contained). Whether the document's rendered text
+// carries this notice. Text that is not rendered, a hidden template included,
+// does not count.
+export function hasMizrahiNotice(text: string): boolean {
+  if (!document.body) return false;
+  const seen = document.body.innerText.replace(/[؜‎‏‪-‮⁦-⁩]/g, '').replace(/\s+/g, ' ');
+  return seen.includes(text);
 }
 
 // Direction marks are removed and every whitespace run, non-breaking included,

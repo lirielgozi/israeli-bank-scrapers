@@ -137,9 +137,22 @@ export type MizrahiLoansReason =
   | 'read-failed'
   | 'two-frames-matched'
   | 'loans-origin-unexpected'
+  // The two below came from loading the loans address directly. The loans page
+  // is now opened through the side menu and they are no longer produced. They
+  // stay so that results stored before still type-check.
   | 'loans-navigation-failed'
   | 'loans-navigation-rejected'
   | 'loans-navigation-redirected'
+  | 'loans-site-unavailable'
+  | 'loans-section-link-missing'
+  | 'loans-section-link-hidden'
+  | 'loans-section-link-ambiguous'
+  | 'loans-menu-link-missing'
+  | 'loans-menu-link-hidden'
+  | 'loans-menu-link-ambiguous'
+  | 'loans-menu-click-failed'
+  | 'loans-menu-not-navigated'
+  | 'loans-document-stale'
   | 'loans-frame-missing'
   | 'loans-frame-foreign-origin'
   | 'loans-document-not-ready'
