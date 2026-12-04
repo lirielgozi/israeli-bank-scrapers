@@ -204,7 +204,7 @@ export type MizrahiMenuLinkState = 'shown' | 'clicked' | 'hidden' | 'missing' | 
 export function findMizrahiMenuLink(target: MizrahiMenuLink & { click: boolean }): MizrahiMenuLinkState {
   const strip = (s: string | null) =>
     (s || '')
-      .replace(/[؜‎‏‪-‮⁦-⁩]/g, '')
+      .replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '')
       .replace(/\s+/g, ' ')
       .trim();
   const leads = (a: HTMLAnchorElement) => {
@@ -241,13 +241,35 @@ export function findMizrahiMenuLink(target: MizrahiMenuLink & { click: boolean }
 // outage on 2026-12-04.
 export const MIZRAHI_SITE_UNAVAILABLE_TEXT = 'האתר אינו זמין כעת';
 
-// IN PAGE (serialised, self-contained). Whether the document's rendered text
-// carries this notice. Text that is not rendered, a hidden template included,
-// does not count.
+// IN PAGE (serialised, self-contained). Whether the notice is on screen in this
+// document: the innermost elements whose text holds it, at least one of them
+// with a box of some size, inside no ancestor that is not displayed, invisible,
+// fully transparent, or of no size with its overflow cut off. Text that is in
+// the document and not seen, a collapsed or transparent notice included, does
+// not count.
 export function hasMizrahiNotice(text: string): boolean {
-  if (!document.body) return false;
-  const seen = document.body.innerText.replace(/[؜‎‏‪-‮⁦-⁩]/g, '').replace(/\s+/g, ' ');
-  return seen.includes(text);
+  const strip = (s: string | null) =>
+    (s || '').replace(/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, '').replace(/\s+/g, ' ');
+  const body = document.body;
+  if (!body || !strip(body.textContent).includes(text)) return false;
+  const holders = Array.from(body.querySelectorAll('*')).filter(
+    e =>
+      !['SCRIPT', 'STYLE', 'TEMPLATE', 'NOSCRIPT'].includes(e.tagName) &&
+      strip(e.textContent).includes(text) &&
+      !Array.from(e.children).some(child => strip(child.textContent).includes(text)),
+  );
+  const seen = (e: Element) => {
+    const own = e.getBoundingClientRect();
+    if (!own.width || !own.height) return false;
+    for (let current: Element | null = e; current; current = current.parentElement) {
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
+      const box = current.getBoundingClientRect();
+      if ((!box.width || !box.height) && style.overflow !== 'visible') return false;
+    }
+    return true;
+  };
+  return holders.some(seen);
 }
 
 // Direction marks are removed and every whitespace run, non-breaking included,

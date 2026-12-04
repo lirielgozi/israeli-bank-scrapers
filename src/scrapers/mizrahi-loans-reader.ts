@@ -42,6 +42,12 @@ const SECTION_LINK: MizrahiMenuLink = {
   label: 'הלוואות ומשכנתאות',
 };
 const LOANS_LINK: MizrahiMenuLink = { path: LOANS_PATH, label: 'פירוט הלוואות שקליות' };
+// A sibling of the loans link in the same submenu, a page that only shows
+// details. It is the way off the loans route when the section link stays put.
+const LEAVE_LINK: MizrahiMenuLink = {
+  path: '/OnlineApp/mashkanta/legacy/legacy-Loan-P513',
+  label: "פירוט הלוואות במט''ח",
+};
 const POPUP_NAME = 'sharedPopup';
 const MAX_LOANS = 12;
 const MAX_PAGES = 12;
@@ -181,11 +187,17 @@ const appPath = (run: Run): string | null => {
 };
 // Where an address leads, for the log: the origin and the path of a web
 // address, the scheme alone of anything else. Never its query or its fragment,
-// which may carry a session or an account.
+// and no path segment with a digit in it, which may carry a session or an
+// account: such a segment is logged as ':id'.
 export function mizrahiLandedAddress(address: string): string {
   try {
     const url = new URL(address);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? `${url.origin}${url.pathname}` : url.protocol;
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return url.protocol;
+    const path = url.pathname
+      .split('/')
+      .map(segment => (/[0-9]/.test(segment) ? ':id' : segment))
+      .join('/');
+    return `${url.origin}${path}`;
   } catch {
     return 'unreadable';
   }
@@ -237,21 +249,22 @@ type Opened =
   | { ok: true; frame: Frame; bankAsOf: string; total: number; loans: MizrahiLoanRow[] }
   | { ok: false; reason: MizrahiLoansReason };
 
-// Exactly one frame may hold the loans document. A list with loans is taken at
-// once. Anything else on a loaded document, a stated "no loans" included, has
-// to hold for the settle time first, so a page still filling is not believed.
+// When a loans document began, or null when that cannot be read.
+const beganAt = (raw: RawGridDocument): number | null =>
+  typeof raw.timeOrigin === 'number' && Number.isFinite(raw.timeOrigin) ? raw.timeOrigin : null;
 // Whether a loans document is one not read before. One whose beginning cannot
-// be read cannot be told from the one before, so it counts as new only when
-// there was none before.
+// be read cannot be told from one read before, so it is never read at all.
 function isNewDocument(run: Run, raw: RawGridDocument): boolean {
-  const began = raw.timeOrigin;
-  if (typeof began !== 'number' || !Number.isFinite(began)) return run.documents.size === 0;
-  return !run.documents.has(began);
+  const began = beganAt(raw);
+  return began !== null && !run.documents.has(began);
 }
 
 // Called once the page's address is the loans route: leaving it is a redirect.
 // The bank's outage notice ends the look, whatever else the page shows. A loans
 // document already read is the page before, still shown, and is never read again.
+// Exactly one frame may hold the loans document. A list with loans is taken at
+// once. Anything else on a loaded document, a stated "no loans" included, has
+// to hold for the settle time first, so a page still filling is not believed.
 async function findLoansDocument(run: Run): Promise<Opened> {
   const cut = left(run) < run.options.stepMs;
   const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
@@ -268,7 +281,11 @@ async function findLoansDocument(run: Run): Promise<Opened> {
     if (found.length > 1) reason = 'two-frames-matched';
     else if (!found.length) {
       if (!onLoansPage(run)) return { ok: false, reason: redirected(run) };
-      reason = all.length ? 'loans-document-stale' : 'loans-frame-missing';
+      reason = all.some(answer => beganAt(answer.raw) === null)
+        ? 'loans-document-unidentified'
+        : all.length
+          ? 'loans-document-stale'
+          : 'loans-frame-missing';
     } else if (originOf(found[0].frame.url()) !== run.options.origin) reason = 'loans-frame-foreign-origin';
     else {
       const parsed = parseMizrahiLoansDocument(found[0].raw);
@@ -287,7 +304,13 @@ async function findLoansDocument(run: Run): Promise<Opened> {
         if (reason !== 'loans-document-not-ready') verdict = { ok: false, reason };
       }
     }
-    if (settled(verdict ? reason : null) && verdict) return kept(run, verdict, found[0].raw);
+    // A list read whole and a document refused share a reason when the grid is
+    // empty, so the verdict's kind is part of what must hold: a stated "no
+    // loans" is believed only once it has held for the whole settle time itself.
+    const held = verdict
+      ? `${verdict.ok ? `reported:${verdict.bankAsOf}:${verdict.total}` : 'refused'}:${reason}`
+      : null;
+    if (settled(held) && verdict) return kept(run, verdict, found[0].raw);
     if (Date.now() >= until) break;
     await pause(run);
   }
@@ -295,8 +318,8 @@ async function findLoansDocument(run: Run): Promise<Opened> {
 }
 // A loans document that was read is noted, so that it is never read again.
 function kept(run: Run, opened: Opened, raw: RawGridDocument): Opened {
-  if (opened.ok && typeof raw.timeOrigin === 'number' && Number.isFinite(raw.timeOrigin))
-    run.documents.add(raw.timeOrigin);
+  const began = beganAt(raw);
+  if (opened.ok && began !== null) run.documents.add(began);
   return opened;
 }
 
@@ -310,6 +333,11 @@ const LOANS_REASONS: MenuReasons = {
   missing: 'loans-menu-link-missing',
   hidden: 'loans-menu-link-hidden',
   ambiguous: 'loans-menu-link-ambiguous',
+};
+const LEAVE_REASONS: MenuReasons = {
+  missing: 'loans-leave-link-missing',
+  hidden: 'loans-leave-link-hidden',
+  ambiguous: 'loans-leave-link-ambiguous',
 };
 
 // One look at a menu link in the top document, which holds the side menu. A
@@ -347,25 +375,72 @@ async function clickMenuLink(
   return state === 'hidden' ? reasons.hidden : state === 'ambiguous' ? reasons.ambiguous : reasons.missing;
 }
 
-// After a click on a menu link: waits for the page's address to become this
-// path of the application. Landing outside the application is a redirect at
-// once. Settling on another path of it is a redirect too. Staying where the
-// click was made is a click that did not navigate.
-async function waitForPath(run: Run, wanted: string, from: string | null): Promise<MizrahiLoansReason | null> {
-  const cut = left(run) < run.options.stepMs;
-  const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
+type Moved = { ok: true; path: string } | { ok: false; reason: MizrahiLoansReason };
+
+// After a click on a menu link: waits for the page's address to become one of
+// these paths of the application, for the step's time or a shorter bound.
+// Landing outside the application is a redirect at once. Settling on another
+// path of it is a redirect too. Staying where the click was made is a click
+// that did not navigate.
+async function waitForPath(
+  run: Run,
+  wanted: string[],
+  from: string | null,
+  boundMs = run.options.stepMs,
+): Promise<Moved> {
+  const fail = (reason: MizrahiLoansReason): Moved => ({ ok: false, reason });
+  const cut = left(run) < boundMs;
+  const until = Math.min(run.deadline, Date.now() + boundMs);
   const settled = settler(run.options.settleMs);
   for (;;) {
     const path = appPath(run);
-    if (path === null) return redirected(run);
-    if (path === wanted) return null;
-    if (await siteUnavailable(run)) return 'loans-site-unavailable';
-    if (settled(path !== from ? path : null)) return redirected(run);
+    if (path === null) return fail(redirected(run));
+    if (wanted.includes(path)) return { ok: true, path };
+    if (await siteUnavailable(run)) return fail('loans-site-unavailable');
+    if (settled(path !== from ? path : null)) return fail(redirected(run));
     if (Date.now() >= until) break;
     await pause(run);
   }
-  if (cut) return 'budget-exhausted';
-  return appPath(run) === from ? 'loans-menu-not-navigated' : redirected(run);
+  if (cut) return fail('budget-exhausted');
+  return fail(appPath(run) === from ? 'loans-menu-not-navigated' : redirected(run));
+}
+
+// Leaves the loans route for the next loan, so that the loans link can bring
+// a loans page that was not read yet. The sibling link in the submenu changes
+// the route when it is on screen. Otherwise the section link is clicked, which
+// may only fold or unfold the submenu while the session is inside the section:
+// when the route has not changed within the settle time, the sibling link,
+// now on screen or about to be, is the way off.
+async function leaveLoansPage(run: Run): Promise<MizrahiLoansReason | null> {
+  const from = LOANS_PATH;
+  if ((await menuLink(run, LEAVE_LINK, false)) !== 'shown') {
+    const section = await clickMenuLink(run, SECTION_LINK, SECTION_REASONS);
+    if (section) return section;
+    const moved = await waitForPath(run, [SECTION_LINK.path], from, run.options.settleMs);
+    if (moved.ok) return null;
+    if (moved.reason !== 'loans-menu-not-navigated') return moved.reason;
+  }
+  const leave = await clickMenuLink(run, LEAVE_LINK, LEAVE_REASONS);
+  if (leave) return leave;
+  const moved = await waitForPath(run, [LEAVE_LINK.path], from);
+  return moved.ok ? null : moved.reason;
+}
+
+// Before the loans link is clicked again: no frame may still hold a loans
+// document, or the page found after the click could be the one already read.
+// The application changes its address before it changes what it shows.
+async function waitLoansDocumentGone(run: Run): Promise<MizrahiLoansReason | null> {
+  const cut = left(run) < run.options.stepMs;
+  const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
+  for (;;) {
+    if (appPath(run) === null) return redirected(run);
+    if (await siteUnavailable(run)) return 'loans-site-unavailable';
+    const seen = await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC));
+    if (!seen.some(answer => isMizrahiLoansDocument(answer.value))) return null;
+    if (Date.now() >= until) break;
+    await pause(run);
+  }
+  return cut ? 'budget-exhausted' : 'loans-document-stale';
 }
 
 // The loans page is opened the way a person opens it, through the side menu of
@@ -374,33 +449,40 @@ async function waitForPath(run: Run, wanted: string, from: string | null): Promi
 // by its address: a load of that address in a tab of its own was seen to end on
 // the bank's logout page. Returning for the next loan, the session is already
 // on the loans route, where a click on the loans link may well do nothing. So
-// it leaves through the section link and comes back through the loans link.
-// Each step waits for its own outcome, all inside the read's time budget.
+// it leaves the route first, waits for the loans already read to be gone, and
+// comes back through the loans link. Each step waits for its own outcome, all
+// inside the read's time budget.
 async function openLoansPage(run: Run): Promise<Opened> {
   const fail = (reason: MizrahiLoansReason): Opened => ({ ok: false, reason });
   if (originOf(run.page.url()) !== run.options.origin) return fail('loans-origin-unexpected');
   if (left(run) <= 0) return fail('budget-exhausted');
-  let openSection = appPath(run) === LOANS_PATH;
-  if (!openSection) {
+  if (appPath(run) === LOANS_PATH) {
+    const leaving = await leaveLoansPage(run);
+    if (leaving) return fail(leaving);
+  } else if ((await menuLink(run, LOANS_LINK, false)) !== 'shown') {
     // Anything but the loans link on screen, a look that failed included, and
     // the section is opened first. Its own click then names what is wrong.
-    openSection = (await menuLink(run, LOANS_LINK, false)) !== 'shown';
-  }
-  if (openSection) {
     const from = appPath(run);
     const section = await clickMenuLink(run, SECTION_LINK, SECTION_REASONS);
     if (section) return fail(section);
     // A click on the section the session is already in need not move it.
     if (from !== SECTION_LINK.path) {
-      const moved = await waitForPath(run, SECTION_LINK.path, from);
-      if (moved) return fail(moved);
+      // The section may forward to the loans route by itself. Every check on
+      // the loans document holds as for a click on the loans link.
+      const moved = await waitForPath(run, [SECTION_LINK.path, LOANS_PATH], from);
+      if (!moved.ok) return fail(moved.reason);
+      if (moved.path === LOANS_PATH) return findLoansDocument(run);
     }
+  }
+  if (run.documents.size) {
+    const gone = await waitLoansDocumentGone(run);
+    if (gone) return fail(gone);
   }
   const from = appPath(run);
   const clicked = await clickMenuLink(run, LOANS_LINK, LOANS_REASONS);
   if (clicked) return fail(clicked);
-  const arrived = await waitForPath(run, LOANS_PATH, from);
-  if (arrived) return fail(arrived);
+  const arrived = await waitForPath(run, [LOANS_PATH], from);
+  if (!arrived.ok) return fail(arrived.reason);
   return findLoansDocument(run);
 }
 

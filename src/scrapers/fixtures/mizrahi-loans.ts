@@ -323,12 +323,14 @@ export const LEGACY_FRAME =
   '<iframe id="legacyIframe" name="legacyIframe" class="legacyIframe legacy-Loan-P060" src="/OnlineApp/ngOnline/index.html#/empty-page/"></iframe>';
 export const SECTION_LINK_HTML = `<a href="${SECTION_PATH}">הלוואות ומשכנתאות</a>`;
 export const LOANS_LINK_HTML = `<a href="${LOANS_PATH}">פירוט הלוואות שקליות</a>`;
+export const LEAVE_PATH = '/OnlineApp/mashkanta/legacy/legacy-Loan-P513';
+export const LEAVE_LINK_HTML = `<a href="${LEAVE_PATH}">פירוט הלוואות במט''ח</a>`;
 // The submenu as observed: the loans link and three siblings, labels invented.
 export const MENU_HTML = `<a href="${DEPOSITS_PATH}">פיקדונות וחסכונות</a>
 ${SECTION_LINK_HTML}
 <ul id="loansSubmenu">
 <li>${LOANS_LINK_HTML}</li>
-<li><a href="/OnlineApp/mashkanta/legacy/legacy-Loan-P513">קישור א</a></li>
+<li>${LEAVE_LINK_HTML}</li>
 <li><a href="/OnlineApp/mashkanta/legacy/legacy-Loan-P461">קישור ב</a></li>
 <li><a href="/OnlineApp/mashkanta/legacy/legacy-Loan-P078">קישור ג</a></li>
 </ul>`;
@@ -353,7 +355,8 @@ export interface AppShell {
   open: string;
 }
 // A link marked data-dead is clicked and leads nowhere. Every click on a menu
-// link is kept in window.menuClicks, as the path it leads to.
+// link is kept in window.menuClicks, as the path it leads to, and whether the
+// route's outlet still held a frame at that moment in window.framesAtClick.
 export function appShellHtml(overrides: Partial<AppShell> = {}): string {
   const o: AppShell = {
     menu: MENU_HTML,
@@ -383,6 +386,7 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
   var config = ${JSON.stringify(config)};
   var visits = 0;
   window.menuClicks = [];
+  window.framesAtClick = [];
   function render() {
     var path = location.pathname;
     var submenu = document.getElementById('loansSubmenu');
@@ -404,6 +408,7 @@ export function appShellHtml(overrides: Partial<AppShell> = {}): string {
     event.preventDefault();
     var url = new URL(a.href);
     window.menuClicks.push(url.pathname);
+    window.framesAtClick.push(!!document.querySelector('#outlet iframe'));
     if (a.hasAttribute('data-dead') || url.pathname === location.pathname) return;
     history.pushState(null, '', url.pathname);
     if (config.renderMs) setTimeout(render, config.renderMs);
