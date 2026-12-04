@@ -185,17 +185,22 @@ const appPath = (run: Run): string | null => {
     return null;
   }
 };
+// The segments of the application's own routes that the reader uses. They
+// name pages, never a session or an account, and are logged as they are.
+const KNOWN_SEGMENTS = new Set(
+  [LOANS_PATH, SECTION_LINK.path, LEAVE_LINK.path].flatMap(path => path.split('/')).filter(Boolean),
+);
 // Where an address leads, for the log: the origin and the path of a web
 // address, the scheme alone of anything else. Never its query or its fragment,
-// and no path segment with a digit in it, which may carry a session or an
-// account: such a segment is logged as ':id'.
+// and no other path segment with a digit in it, which may carry a session or
+// an account: such a segment is logged as ':id'.
 export function mizrahiLandedAddress(address: string): string {
   try {
     const url = new URL(address);
     if (url.protocol !== 'https:' && url.protocol !== 'http:') return url.protocol;
     const path = url.pathname
       .split('/')
-      .map(segment => (/[0-9]/.test(segment) ? ':id' : segment))
+      .map(segment => (/[0-9]/.test(segment) && !KNOWN_SEGMENTS.has(segment) ? ':id' : segment))
       .join('/');
     return `${url.origin}${path}`;
   } catch {
@@ -427,8 +432,10 @@ async function leaveLoansPage(run: Run): Promise<MizrahiLoansReason | null> {
 }
 
 // Before the loans link is clicked again: no frame may still hold a loans
-// document, or the page found after the click could be the one already read.
-// The application changes its address before it changes what it shows.
+// document already read, or the page found after the click could be it. The
+// application changes its address before it changes what it shows. Another
+// page built on the same grid, the sibling page included, is not waited for:
+// the loans list is told from it by its title and heading when it is read.
 async function waitLoansDocumentGone(run: Run): Promise<MizrahiLoansReason | null> {
   const cut = left(run) < run.options.stepMs;
   const until = Math.min(run.deadline, Date.now() + run.options.stepMs);
@@ -436,7 +443,11 @@ async function waitLoansDocumentGone(run: Run): Promise<MizrahiLoansReason | nul
     if (appPath(run) === null) return redirected(run);
     if (await siteUnavailable(run)) return 'loans-site-unavailable';
     const seen = await scan(run, frame => frame.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC));
-    if (!seen.some(answer => isMizrahiLoansDocument(answer.value))) return null;
+    const read = (raw: RawGridDocument) => {
+      const began = beganAt(raw);
+      return began !== null && run.documents.has(began);
+    };
+    if (!seen.some(answer => isMizrahiLoansDocument(answer.value) && read(answer.value))) return null;
     if (Date.now() >= until) break;
     await pause(run);
   }

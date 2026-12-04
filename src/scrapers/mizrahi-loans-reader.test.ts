@@ -31,6 +31,7 @@ import {
 // serves itself. The browser cannot reach any host and every value is invented.
 const { LOANS_PATH, SECTION_PATH, DEPOSITS_PATH, LEAVE_PATH } = f;
 const MIDDLE_PATH = '/OnlineApp/ngOnline/index.html';
+const FX_TITLE = "פירוט הלוואות במט''ח";
 const SCHEDULE_PATH = '/Online/Loan/P512.aspx';
 const A = f.LOAN_A.number;
 const B = f.LOAN_B.number;
@@ -372,6 +373,40 @@ describe('loans with their schedules', () => {
     // click on the loans link came only once the list read before had gone.
     expect(await framesAtClick()).toEqual([false, false, true, false]);
   });
+  test('the sibling page on the same grid is no loans list already read: the next loan does not wait for it to go', async () => {
+    const P513_DOC = '/Online/Loan/P513.aspx';
+    await open({
+      ...shell({ routes: { [LEAVE_PATH]: `<iframe src="${P513_DOC}"></iframe>` } }),
+      other: path => (path === P513_DOC ? f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) : null),
+    });
+    const started = Date.now();
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(requestsFor(P513_DOC)).toHaveLength(1);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    // Not a whole step spent waiting for the sibling page to go.
+    expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
+  });
+  test('loans-document-stale: the loans list already read, shown again after the loans link, is never read twice', async () => {
+    // The application keeps the list it showed. The look for it before the
+    // loans link is clicked again does not see it, as when its frame does not
+    // answer in time, so only the check on the list found after the click is left.
+    await open(shell({ holdLoans: true }));
+    const leaving = () => new URL(page.url()).pathname === LEAVE_PATH;
+    const { result, lines } = await logged(() =>
+      readMizrahiLoans(
+        seamed({
+          evaluate: (fn, argument) =>
+            fn === extractMizrahiGridDocument && argument === MIZRAHI_LOANS_SPEC && leaving() ? 'hang' : undefined,
+        }),
+        { ...timing, stepMs: 500 },
+      ),
+    );
+    expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+    expect(lines.join('\n')).toContain('loans page for schedule 2: loans-document-stale');
+    // This time the loans link was clicked, and the list it showed was refused.
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+  });
   test('loans-document-unidentified: a loans document whose beginning cannot be read is never read', async () => {
     await open();
     const result = await readMizrahiLoans(
@@ -625,6 +660,13 @@ describe('the loans list is unavailable, with its reason', () => {
     await open({ loans: () => f.loansHtml({ title: 'אחר' }) });
     expect(await reason()).toEqual(unavailable('loans-title-mismatch'));
     expect(requestsFor(SCHEDULE_PATH)).toHaveLength(0);
+    await page.close();
+    // The sibling page of foreign-currency loans, on the same grid, is never the shekel list.
+    await open({ loans: () => f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) });
+    expect(await reason()).toEqual(unavailable('loans-title-mismatch'));
+    await page.close();
+    await open({ loans: () => f.loansHtml({ heading: FX_TITLE }) });
+    expect(await reason()).toEqual(unavailable('loans-heading-mismatch'));
   });
   test('budget-exhausted: the time is up before anything was asked for, and nothing is requested', async () => {
     await open();
@@ -755,8 +797,15 @@ describe('a redirect is named, and where it landed is logged without its query o
     expect(mizrahiLandedAddress('https://bank.example.invalid/acct/123456/view/s9x/')).toBe(
       'https://bank.example.invalid/acct/:id/view/:id/',
     );
-    expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}${LOANS_PATH}`)).toBe(
+    // The application's own routes that the reader knows are logged as they are.
+    for (const known of [LOANS_PATH, LEAVE_PATH, SECTION_PATH])
+      expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}${known}?s=1#h`)).toBe(`${FIXTURE_ORIGIN}${known}`);
+    // Any other segment with a digit is not, a look-alike of a known one included.
+    expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}/OnlineApp/mashkanta/legacy/legacy-Loan-P999`)).toBe(
       `${FIXTURE_ORIGIN}/OnlineApp/mashkanta/legacy/:id`,
+    );
+    expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}/OnlineApp/legacy-Loan-P060x/7`)).toBe(
+      `${FIXTURE_ORIGIN}/OnlineApp/:id/:id`,
     );
   });
   test('a landing on a path with an id in it is logged without the id', async () => {
