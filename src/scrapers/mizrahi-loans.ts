@@ -374,21 +374,31 @@ export const unavailableMizrahiSchedule = (reason: MizrahiLoanScheduleReason): M
   status: 'unavailable',
   reason,
 });
-export type MizrahiScheduleEvaluation = MizrahiLoanSchedule | { status: 'incomplete'; nextPaymentNumber: number };
+export type MizrahiScheduleEvaluation =
+  | { status: 'unavailable'; reason: MizrahiLoanScheduleReason }
+  | { status: 'incomplete'; nextPaymentNumber: number }
+  | { status: 'ended'; schedule: MizrahiLoanSchedule; nextPaymentNumber: number; lastPageFull: boolean };
 
 // Judges the pages of one schedule read so far, in order. A schedule is whole
 // only when ALL of this holds: payment numbers run 1..N with no gap, every
 // row's principal and interest make its payment, the principal balance never
 // rises from one row to the next and is exactly zero after the last row, and
 // the three columns add up to the bank's three stated totals.
-// The zero balance is what says the last page was read. The stated totals
-// cannot say it alone: totals stated per page would agree with any single page.
+// The stated totals cannot say the last page was read: totals stated per page
+// would agree with any single page. Nor can the zero balance alone: a column
+// misread as zero at the end of a page would end the schedule early. So:
 // 'incomplete' means every row so far is valid and the balance has not reached
-// zero yet, so the schedule continues on a page not read. Whether such a page
-// can be had is the caller's business. Nothing partial is ever returned as a
-// schedule.
+// zero yet, so the schedule continues on a page not read.
+// 'ended' means every row so far is valid and the balance reached zero on the
+// last page. `schedule` is the verdict if no page follows, by the stated
+// totals. A page that follows with any row in it is refused, since nothing is
+// left to pay after a zero balance. `lastPageFull` is false only when the last
+// page holds fewer rows than the first: a grid fills every page but its last,
+// so no page can follow that one. A single page may always be full.
+// Whether a further page can be had is the caller's business. Nothing partial
+// is ever returned as a schedule.
 export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiScheduleEvaluation {
-  const fail = unavailableMizrahiSchedule;
+  const fail = (reason: MizrahiLoanScheduleReason) => ({ status: 'unavailable' as const, reason });
   const payments: MizrahiLoanPayment[] = [];
   const sums = { principal: 0, interest: 0, payments: 0 };
   let totals: typeof sums | null = null;
@@ -458,25 +468,35 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
   }
   // No page at all is no rows at all.
   if (!totals || lastBalance === null) return fail('schedule-no-rows');
-  if (lastBalance !== 0) return { status: 'incomplete', nextPaymentNumber: payments.length + 1 };
-  if (sums.principal !== totals.principal) return fail('schedule-principal-total-mismatch');
-  if (sums.interest !== totals.interest) return fail('schedule-interest-total-mismatch');
-  if (sums.payments !== totals.payments) return fail('schedule-payments-total-mismatch');
-  return {
+  const nextPaymentNumber = payments.length + 1;
+  if (lastBalance !== 0) return { status: 'incomplete', nextPaymentNumber };
+  const rows = (raw: RawGridDocument) => raw.body.filter(isDataRow).length;
+  const lastPageFull = rows(pages[pages.length - 1]) >= rows(pages[0]);
+  const ended = (schedule: MizrahiLoanSchedule): MizrahiScheduleEvaluation => ({
+    status: 'ended',
+    schedule,
+    nextPaymentNumber,
+    lastPageFull,
+  });
+  if (sums.principal !== totals.principal) return ended(fail('schedule-principal-total-mismatch'));
+  if (sums.interest !== totals.interest) return ended(fail('schedule-interest-total-mismatch'));
+  if (sums.payments !== totals.payments) return ended(fail('schedule-payments-total-mismatch'));
+  return ended({
     status: 'reported',
     reason: null,
     payments,
     totalPrincipal: totals.principal / 100,
     totalInterest: totals.interest / 100,
     totalPayments: totals.payments / 100,
-  };
+  });
 }
 
 // The pages handed in are all there is: a schedule whose balance has not
 // reached zero is unavailable, never a shorter schedule.
 export function parseMizrahiSchedule(pages: RawGridDocument[]): MizrahiLoanSchedule {
   const result = evaluateMizrahiSchedule(pages);
-  return result.status === 'incomplete' ? unavailableMizrahiSchedule('schedule-last-balance-not-zero') : result;
+  if (result.status === 'incomplete') return unavailableMizrahiSchedule('schedule-last-balance-not-zero');
+  return result.status === 'ended' ? result.schedule : result;
 }
 
 // The first payment number a schedule page shows, to tell a new page from the

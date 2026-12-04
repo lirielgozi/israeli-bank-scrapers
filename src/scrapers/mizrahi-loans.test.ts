@@ -522,6 +522,42 @@ describe('schedule document', () => {
     ];
     expect(await scheduleReason({ ...cells(level), totals: ownTotals(level) })).toBe('reported');
   });
+  test('schedule-row-after-zero-balance: a payment of interest alone after the balance reached zero', async () => {
+    const [one, two, three] = f.SCHEDULE_B;
+    const interestOnly = {
+      number: '4',
+      date: '15/01/27',
+      principal: '0.00',
+      interest: '5.00',
+      total: '5.00',
+      balance: '0.00',
+    };
+    const rows = [one, two, three, interestOnly];
+    expect(await scheduleReason({ rows: rows.map(f.paymentCells), totals: ownTotals(rows) })).toBe(
+      'schedule-row-after-zero-balance',
+    );
+  });
+  test('a zero balance ends the rows read so far, and says whether a page could still follow', async () => {
+    const ended = f.SCHEDULE_A.slice(0, 50).map((p, i) => (i < 49 ? p : { ...p, balance: '0.00' }));
+    const first = await scheduleRaw({ ...pageOne, rows: ended.map(f.paymentCells), totals: ownTotals(ended) });
+    // A first page alone may always be full: the grid could hold more pages.
+    expect(evaluateMizrahiSchedule([first])).toMatchObject({
+      status: 'ended',
+      nextPaymentNumber: 51,
+      lastPageFull: true,
+      schedule: { status: 'reported' },
+    });
+    // A last page shorter than the first is a grid's last page.
+    const whole = evaluateMizrahiSchedule([await scheduleRaw(pageOne), await scheduleRaw(pageTwo)]);
+    expect(whole).toMatchObject({ status: 'ended', nextPaymentNumber: 61, lastPageFull: false });
+    // Totals that disagree are the verdict if nothing follows, and nothing is reported.
+    expect(evaluateMizrahiSchedule([await scheduleRaw({ ...pageOne, rows: ended.map(f.paymentCells) })])).toEqual({
+      status: 'ended',
+      nextPaymentNumber: 51,
+      lastPageFull: true,
+      schedule: { status: 'unavailable', reason: 'schedule-principal-total-mismatch' },
+    });
+  });
   test('the last page is known by its zero balance, not by its pager: a "next" still offered changes nothing', async () => {
     const last = await scheduleRaw(pageTwo);
     expect(last.nextControls).toBe(2);

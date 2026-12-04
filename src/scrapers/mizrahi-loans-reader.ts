@@ -313,6 +313,10 @@ async function waitSchedulePage(run: Run, loanNumber: string, expectedFirst: num
   for (;;) {
     const popups = await popupFrames(run);
     let final = false;
+    // A first page whose rows end at zero and whose totals disagree. Its verdict
+    // holds for the settle time like any other, and then it is handed on as a
+    // page: whether a page follows it is for the caller to find out.
+    let ended: { frame: Frame; raw: RawGridDocument } | null = null;
     if (popups.length > 1) reason = 'two-frames-matched';
     else if (!popups.length) reason = 'schedule-popup-missing';
     else if (popups[0].parentFrame() !== run.page.mainFrame()) reason = 'schedule-popup-misplaced';
@@ -333,12 +337,14 @@ async function waitSchedulePage(run: Run, loanNumber: string, expectedFirst: num
         reason = 'schedule-paging-failed';
       } else {
         const first = evaluateMizrahiSchedule([raw]);
-        if (first.status !== 'unavailable') return { ok: true, frame: popups[0], raw };
-        reason = first.reason;
+        const verdict = first.status === 'ended' ? first.schedule : first;
+        if (verdict.status !== 'unavailable') return { ok: true, frame: popups[0], raw };
+        reason = verdict.reason;
         final = true;
+        if (first.status === 'ended') ended = { frame: popups[0], raw };
       }
     }
-    if (settled(final ? reason : null)) return { ok: false, reason };
+    if (settled(final ? reason : null)) return ended ? { ok: true, ...ended } : { ok: false, reason };
     if (Date.now() >= until) break;
     await pause(run);
   }
@@ -375,12 +381,22 @@ async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise
     if (!got.ok) return fail(got.reason);
     pages.push(got.raw);
     const result = evaluateMizrahiSchedule(pages);
-    if (result.status !== 'incomplete') return result;
-    // The balance has not reached zero, so the schedule goes on. With nowhere
-    // to go it is not whole. A "next" that is still offered proves nothing by
-    // itself either: the grid may offer it on its last page too, and then the
-    // click below brings no page that follows.
-    if (got.raw.nextControls === 0) return fail('schedule-last-balance-not-zero');
+    if (result.status === 'unavailable') return result;
+    if (result.status === 'ended') {
+      // The balance reached zero. That ends the schedule only when no page can
+      // follow: none is offered, or this page is shorter than the first, which
+      // only a grid's last page is. Otherwise a misread zero at the end of a
+      // full page would cut the schedule short, so the next page is asked for
+      // once more. Rows on it are refused by the zero balance before them, and
+      // a page that does not come leaves the schedule unavailable.
+      if (got.raw.nextControls === 0 || !result.lastPageFull) return result.schedule;
+    } else if (got.raw.nextControls === 0) {
+      // The balance has not reached zero, so the schedule goes on. With nowhere
+      // to go it is not whole. A "next" that is still offered proves nothing by
+      // itself either: the grid may offer it on its last page too, and then the
+      // click below brings no page that follows.
+      return fail('schedule-last-balance-not-zero');
+    }
     if (pages.length >= MAX_PAGES) return fail('schedule-too-many-pages');
     if (left(run) <= 0) return fail('budget-exhausted');
     const next = await call(run, () => got.frame.evaluate(clickMizrahiGridNext, MIZRAHI_SCHEDULE_SPEC.tableId)).catch(

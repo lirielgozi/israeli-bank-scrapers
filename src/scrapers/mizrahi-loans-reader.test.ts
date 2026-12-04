@@ -680,6 +680,109 @@ describe('a schedule is whole or it is unavailable', () => {
   });
 });
 
+describe('a zero balance ends the schedule only when no page can follow', () => {
+  withBrowser();
+  // Loan A's first schedule, or its reason. Loan B's schedule is always whole.
+  const readA = async (schedule: Routes['schedule']) => {
+    await open({ schedule: (loan, method) => (loan === A ? schedule(loan, method) : f.scheduleHtml()) });
+    const result = await read();
+    if (result.status !== 'reported') throw new Error('unavailable');
+    expect(result.loans[1].schedule.status).toBe('reported');
+    const first = result.loans[0].schedule;
+    if (first.status === 'unavailable') expect(first).not.toHaveProperty('payments');
+    return first;
+  };
+  const verdict = (schedule: Awaited<ReturnType<typeof readA>>) =>
+    schedule.status === 'reported' ? `reported ${schedule.payments.length}` : schedule.reason;
+  const swapping = (pages: string[][][], totals: f.SchedulePage['totals']) =>
+    f.scheduleHtml({ rows: pages[0], totals, pager: true, extra: f.swappingPagerScript(pages) });
+  // Loan A's 60 payments with the balance column read as zero from row 50, the
+  // last row of the first page. Ten more payments follow on page 2.
+  const zeroed = f.SCHEDULE_A.map((p, i) => (i < 49 ? p : { ...p, balance: '0.00' }));
+  const zeroOne = zeroed.slice(0, 50).map(f.paymentCells);
+  const zeroTwo = zeroed.slice(50).map(f.paymentCells);
+  const perPage = ownTotals(zeroed.slice(0, 50));
+
+  test('page 1 ends at zero and page 2 has more rows, with totals stated per page: refused', async () => {
+    const html = swapping([zeroOne, zeroTwo], perPage);
+    expect(verdict(await readA(() => html))).toBe('schedule-row-after-zero-balance');
+  });
+  test('page 1 ends at zero and page 2 has more rows, with totals of the whole schedule: refused', async () => {
+    const html = swapping([zeroOne, zeroTwo], f.SCHEDULE_A_TOTALS);
+    expect(verdict(await readA(() => html))).toBe('schedule-row-after-zero-balance');
+  });
+  test('page 2 holds a payment of interest alone after the zero: refused', async () => {
+    const interestOnly = { ...f.SCHEDULE_A[50], principal: '0.00', total: '52.50', balance: '0.00' };
+    const html = swapping([zeroOne, [f.paymentCells(interestOnly)]], perPage);
+    expect(verdict(await readA(() => html))).toBe('schedule-row-after-zero-balance');
+  });
+  test('one page that ends at zero with no next page offered is reported as before', async () => {
+    const schedule = await readA(() => f.scheduleHtml());
+    expect(schedule).toMatchObject({
+      status: 'reported',
+      totalPrincipal: 3000,
+      totalInterest: 60,
+      totalPayments: 3060,
+    });
+    expect(verdict(schedule)).toBe('reported 3');
+    await page.close();
+    // A pager whose "next" is disabled offers no next page either.
+    const disabled = f.scheduleHtml({ pager: true, next: 'type="button" disabled' });
+    expect(verdict(await readA(() => disabled))).toBe('reported 3');
+  });
+  test('two pages that end at zero on a shorter page 2, its "next" still offered, are reported', async () => {
+    // That this "next" is not clicked is tested above, with a pager that posts.
+    const started = Date.now();
+    expect(verdict(await readA(() => swappingA))).toBe('reported 60');
+    // Asking for a page that does not come would cost a whole step.
+    expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
+  });
+  test('page 1 ends at zero and the "next" it offers brings nothing: schedule-paging-failed', async () => {
+    const stuck = f.scheduleHtml({ rows: zeroOne, totals: perPage, pager: true });
+    expect(verdict(await readA(() => stuck))).toBe('schedule-paging-failed');
+    await page.close();
+    // The next page comes, and it is empty.
+    const empty = swapping([zeroOne, []], perPage);
+    expect(verdict(await readA(() => empty))).toBe('schedule-paging-failed');
+  });
+  test('page 1 ends at zero and the "next" click fails: schedule-paging-failed', async () => {
+    await open({ schedule: loan => (loan === A ? swapping([zeroOne, zeroTwo], perPage) : f.scheduleHtml()) });
+    const result = await readMizrahiLoans(
+      seamed({ evaluate: fn => (fn === clickMizrahiGridNext ? 'fail' : undefined) }),
+      timing,
+    );
+    expect(schedules(result)).toEqual(['schedule-paging-failed', 'reported']);
+  });
+  test('a full last page that ends at zero, its "next" still offered and bringing nothing, is not reported', async () => {
+    // 100 payments on two full pages. Whether a third page follows cannot be
+    // told without asking, and asking brings nothing.
+    const hundred = f.payments(100, 100000, 100, 1, 27);
+    const pages = [hundred.slice(0, 50), hundred.slice(50)].map(rows => rows.map(f.paymentCells));
+    expect(verdict(await readA(() => swapping(pages, ownTotals(hundred))))).toBe('schedule-paging-failed');
+    await page.close();
+    // The same two pages with no next page offered on page 2.
+    let posts = 0;
+    const reloading = (_: string, method: string) => {
+      if (method === 'POST') posts += 1;
+      const rows = pages[posts ? 1 : 0];
+      const next = posts ? 'type="submit" disabled' : 'type="submit"';
+      return f.scheduleHtml({ rows, totals: ownTotals(hundred), pager: true, next });
+    };
+    expect(verdict(await readA(reloading))).toBe('reported 100');
+    expect(posts).toBe(1);
+  });
+  test('the page cap holds when every page ends full', async () => {
+    // Twelve full pages of one payment each, the last ending at zero: a
+    // thirteenth page would have to be asked for, and the cap forbids it.
+    const twelve = f.payments(12, 100000, 100, 1, 27);
+    const html = swapping(
+      twelve.map(p => [f.paymentCells(p)]),
+      ownTotals(twelve),
+    );
+    expect(verdict(await readA(() => html))).toBe('schedule-too-many-pages');
+  });
+});
+
 describe('the time budget holds', () => {
   withBrowser();
   test('a call into the page that never answers costs the budget and no more', async () => {
