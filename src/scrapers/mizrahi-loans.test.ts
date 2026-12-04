@@ -4,6 +4,7 @@ import * as f from './fixtures/mizrahi-loans';
 import {
   MIZRAHI_LOANS_SPEC,
   MIZRAHI_SCHEDULE_LINK,
+  MIZRAHI_SCHEDULE_PAGE_SIZE,
   MIZRAHI_SCHEDULE_SPEC,
   type RawGridDocument,
   checkMizrahiScheduleUrl,
@@ -540,14 +541,21 @@ describe('schedule document', () => {
   test('a zero balance ends the rows read so far, and says whether a page could still follow', async () => {
     const ended = f.SCHEDULE_A.slice(0, 50).map((p, i) => (i < 49 ? p : { ...p, balance: '0.00' }));
     const first = await scheduleRaw({ ...pageOne, rows: ended.map(f.paymentCells), totals: ownTotals(ended) });
-    // A first page alone may always be full: the grid could hold more pages.
+    // A full page of 50 rows: the grid could hold more pages.
+    expect(MIZRAHI_SCHEDULE_PAGE_SIZE).toBe(50);
     expect(evaluateMizrahiSchedule([first])).toMatchObject({
       status: 'ended',
       nextPaymentNumber: 51,
       lastPageFull: true,
       schedule: { status: 'reported' },
     });
-    // A last page shorter than the first is a grid's last page.
+    // A page of fewer rows is the grid's last page, the first page included.
+    expect(evaluateMizrahiSchedule([await scheduleRaw({ pager: true })])).toMatchObject({
+      status: 'ended',
+      nextPaymentNumber: 4,
+      lastPageFull: false,
+      schedule: { status: 'reported' },
+    });
     const whole = evaluateMizrahiSchedule([await scheduleRaw(pageOne), await scheduleRaw(pageTwo)]);
     expect(whole).toMatchObject({ status: 'ended', nextPaymentNumber: 61, lastPageFull: false });
     // Totals that disagree are the verdict if nothing follows, and nothing is reported.

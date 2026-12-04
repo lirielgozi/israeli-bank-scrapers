@@ -384,11 +384,12 @@ async function readSchedule(run: Run, frame: Frame, loanNumber: string): Promise
     if (result.status === 'unavailable') return result;
     if (result.status === 'ended') {
       // The balance reached zero. That ends the schedule only when no page can
-      // follow: none is offered, or this page is shorter than the first, which
-      // only a grid's last page is. Otherwise a misread zero at the end of a
-      // full page would cut the schedule short, so the next page is asked for
-      // once more. Rows on it are refused by the zero balance before them, and
-      // a page that does not come leaves the schedule unavailable.
+      // follow: none is offered, or this page holds fewer rows than a full page
+      // (MIZRAHI_SCHEDULE_PAGE_SIZE), which only the grid's last page does,
+      // the first page included. Otherwise a misread zero at the end of a full
+      // page would cut the schedule short, so the next page is asked for once
+      // more. Rows on it are refused by the zero balance before them, and a
+      // page that does not come leaves the schedule unavailable.
       if (got.raw.nextControls === 0 || !result.lastPageFull) return result.schedule;
     } else if (got.raw.nextControls === 0) {
       // The balance has not reached zero, so the schedule goes on. With nowhere

@@ -730,12 +730,41 @@ describe('a zero balance ends the schedule only when no page can follow', () => 
     const disabled = f.scheduleHtml({ pager: true, next: 'type="button" disabled' });
     expect(verdict(await readA(() => disabled))).toBe('reported 3');
   });
-  test('two pages that end at zero on a shorter page 2, its "next" still offered, are reported', async () => {
-    // That this "next" is not clicked is tested above, with a pager that posts.
+  // A pager that posts the document for its next page, so every click counts.
+  const posting = (pages: Array<Partial<f.SchedulePage>>) => {
+    const counter = { posts: 0 };
+    const serve = (_: string, method: string) => {
+      if (method === 'POST') counter.posts += 1;
+      return f.scheduleHtml({ next: 'type="submit"', ...pages[Math.min(counter.posts, pages.length - 1)] });
+    };
+    return { counter, serve };
+  };
+  test('one short page of 3 rows that ends at zero, its "next" enabled, is reported without a click', async () => {
+    const { counter, serve } = posting([{ pager: true }]);
     const started = Date.now();
-    expect(verdict(await readA(() => swappingA))).toBe('reported 60');
+    expect(verdict(await readA(serve))).toBe('reported 3');
+    expect(counter.posts).toBe(0);
     // Asking for a page that does not come would cost a whole step.
     expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
+  });
+  test('two pages that end at zero on a shorter page 2, its "next" still enabled, are reported', async () => {
+    const { counter, serve } = posting([pageOne, pageTwo]);
+    const started = Date.now();
+    expect(verdict(await readA(serve))).toBe('reported 60');
+    // One click to reach page 2, none after it.
+    expect(counter.posts).toBe(1);
+    expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
+    await page.close();
+    // The same with a grid that swaps its rows in place.
+    expect(verdict(await readA(() => swappingA))).toBe('reported 60');
+  });
+  test('one full page of exactly 50 rows that ends at zero, its "next" bringing nothing: schedule-paging-failed', async () => {
+    // A whole schedule of 50 payments cannot be told from the first page of a
+    // longer one without asking for the next page, and asking brings nothing.
+    const fifty = f.payments(50, 100000, 100, 1, 27);
+    const { counter, serve } = posting([{ rows: fifty.map(f.paymentCells), totals: ownTotals(fifty), pager: true }]);
+    expect(verdict(await readA(serve))).toBe('schedule-paging-failed');
+    expect(counter.posts).toBe(1);
   });
   test('page 1 ends at zero and the "next" it offers brings nothing: schedule-paging-failed', async () => {
     const stuck = f.scheduleHtml({ rows: zeroOne, totals: perPage, pager: true });
@@ -772,14 +801,11 @@ describe('a zero balance ends the schedule only when no page can follow', () => 
     expect(posts).toBe(1);
   });
   test('the page cap holds when every page ends full', async () => {
-    // Twelve full pages of one payment each, the last ending at zero: a
-    // thirteenth page would have to be asked for, and the cap forbids it.
-    const twelve = f.payments(12, 100000, 100, 1, 27);
-    const html = swapping(
-      twelve.map(p => [f.paymentCells(p)]),
-      ownTotals(twelve),
-    );
-    expect(verdict(await readA(() => html))).toBe('schedule-too-many-pages');
+    // Twelve full pages of 50 payments, the last ending at zero: a thirteenth
+    // page would have to be asked for, and the cap forbids it.
+    const many = f.payments(600, 100000, 1, 1, 0);
+    const pages = Array.from({ length: 12 }, (_, i) => many.slice(i * 50, (i + 1) * 50).map(f.paymentCells));
+    expect(verdict(await readA(() => swapping(pages, ownTotals(many))))).toBe('schedule-too-many-pages');
   });
 });
 

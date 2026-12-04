@@ -379,6 +379,12 @@ export type MizrahiScheduleEvaluation =
   | { status: 'incomplete'; nextPaymentNumber: number }
   | { status: 'ended'; schedule: MizrahiLoanSchedule; nextPaymentNumber: number; lastPageFull: boolean };
 
+// Rows per page of the schedule grid. Observed on the live schedule page on
+// 2026-12-03: 50 rows per page, the pager reading "1 - 50". The grid fills
+// every page but its last, so a page with fewer rows is the last one. The
+// pager's text is not read: only this count of data rows is used.
+export const MIZRAHI_SCHEDULE_PAGE_SIZE = 50;
+
 // Judges the pages of one schedule read so far, in order. A schedule is whole
 // only when ALL of this holds: payment numbers run 1..N with no gap, every
 // row's principal and interest make its payment, the principal balance never
@@ -392,10 +398,9 @@ export type MizrahiScheduleEvaluation =
 // 'ended' means every row so far is valid and the balance reached zero on the
 // last page. `schedule` is the verdict if no page follows, by the stated
 // totals. A page that follows with any row in it is refused, since nothing is
-// left to pay after a zero balance. `lastPageFull` is false only when the last
-// page holds fewer rows than the first: a grid fills every page but its last,
-// so no page can follow that one. A single page may always be full.
-// Whether a further page can be had is the caller's business. Nothing partial
+// left to pay after a zero balance. `lastPageFull` is false when the last
+// page holds fewer rows than MIZRAHI_SCHEDULE_PAGE_SIZE, the first page
+// included: no page can follow that one. Whether a further page can be had is the caller's business. Nothing partial
 // is ever returned as a schedule.
 export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiScheduleEvaluation {
   const fail = (reason: MizrahiLoanScheduleReason) => ({ status: 'unavailable' as const, reason });
@@ -470,8 +475,7 @@ export function evaluateMizrahiSchedule(pages: RawGridDocument[]): MizrahiSchedu
   if (!totals || lastBalance === null) return fail('schedule-no-rows');
   const nextPaymentNumber = payments.length + 1;
   if (lastBalance !== 0) return { status: 'incomplete', nextPaymentNumber };
-  const rows = (raw: RawGridDocument) => raw.body.filter(isDataRow).length;
-  const lastPageFull = rows(pages[pages.length - 1]) >= rows(pages[0]);
+  const lastPageFull = pages[pages.length - 1].body.filter(isDataRow).length >= MIZRAHI_SCHEDULE_PAGE_SIZE;
   const ended = (schedule: MizrahiLoanSchedule): MizrahiScheduleEvaluation => ({
     status: 'ended',
     schedule,
