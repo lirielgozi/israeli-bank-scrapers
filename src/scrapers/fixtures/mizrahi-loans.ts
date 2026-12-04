@@ -305,9 +305,10 @@ export function swappingPagerScript(pages: string[][][]): string {
 })();</script>`;
 }
 
-// The portal around the two documents: the page's own address holds a frame,
-// which holds the frame with the loans document. A schedule opens as one more
-// frame in the top document, named by the portal.
+// The application around the two documents: one page whose side menu changes
+// its route in place, without loading a document. The loans route holds the
+// legacy frame, which holds the frame with the loans document. A schedule opens
+// as one more frame in the top document, named by the portal.
 export const OPEN_SCHEDULE_POPUP = `var holder = document.createElement('div');
   holder.className = 'ng-star-inserted miz-status-notification-container';
   var frame = document.createElement('iframe');
@@ -315,13 +316,115 @@ export const OPEN_SCHEDULE_POPUP = `var holder = document.createElement('div');
   frame.src = '/Online/Loan/P512.aspx?misHalvaa=' + number;
   holder.appendChild(frame);
   document.body.appendChild(holder);`;
-export function portalTopHtml(options: { open?: string; extra?: string; frames?: number } = {}): string {
-  const frame =
-    '<iframe id="legacyIframe" name="legacyIframe" class="legacyIframe legacy-Loan-P060" src="/OnlineApp/ngOnline/index.html#/empty-page/"></iframe>';
+export const DEPOSITS_PATH = '/OnlineApp/hs/legacy/root-main-hs-myDeposits';
+export const SECTION_PATH = '/OnlineApp/mashkanta/legacy/root-main-mashkanta-mash';
+export const LOANS_PATH = '/OnlineApp/mashkanta/legacy/legacy-Loan-P060';
+export const LEGACY_FRAME =
+  '<iframe id="legacyIframe" name="legacyIframe" class="legacyIframe legacy-Loan-P060" src="/OnlineApp/ngOnline/index.html#/empty-page/"></iframe>';
+export const SECTION_LINK_HTML = `<a href="${SECTION_PATH}">הלוואות ומשכנתאות</a>`;
+export const LOANS_LINK_HTML = `<a href="${LOANS_PATH}">פירוט הלוואות שקליות</a>`;
+export const LEAVE_PATH = '/OnlineApp/mashkanta/legacy/legacy-Loan-P513';
+export const LEAVE_LINK_HTML = `<a href="${LEAVE_PATH}">פירוט הלוואות במט''ח</a>`;
+// The submenu as observed: the loans link and three siblings, labels invented.
+export const MENU_HTML = `<a href="${DEPOSITS_PATH}">פיקדונות וחסכונות</a>
+${SECTION_LINK_HTML}
+<ul id="loansSubmenu">
+<li>${LOANS_LINK_HTML}</li>
+<li>${LEAVE_LINK_HTML}</li>
+<li><a href="/OnlineApp/mashkanta/legacy/legacy-Loan-P461">קישור ב</a></li>
+<li><a href="/OnlineApp/mashkanta/legacy/legacy-Loan-P078">קישור ג</a></li>
+</ul>`;
+export interface AppShell {
+  menu: string;
+  // The submenu is on screen only inside the loans section. False: always.
+  collapsed: boolean;
+  // What the loans route shows on each visit to it, the last one repeated.
+  loans: string[];
+  // What other routes show, by path.
+  routes: Record<string, string>;
+  // An open schedule popup is left in place when the route changes.
+  keepPopup: boolean;
+  // Once the loans route was shown, what it shows is kept on every route after.
+  holdLoans: boolean;
+  // Once the route with this path was shown, what it shows is kept on every route after.
+  holdFrom: string | null;
+  // How long after a click the new route is shown.
+  renderMs: number;
+  // Script run after each route is shown, with `path` and `visits` in scope.
+  after: string;
+  // Markup outside the route's outlet, there from the start.
+  extra: string;
+  open: string;
+}
+// A link marked data-dead is clicked and leads nowhere. Every click on a menu
+// link is kept in window.menuClicks, as the path it leads to, and whether the
+// route's outlet still held a frame at that moment in window.framesAtClick.
+export function appShellHtml(overrides: Partial<AppShell> = {}): string {
+  const o: AppShell = {
+    menu: MENU_HTML,
+    collapsed: true,
+    loans: [LEGACY_FRAME],
+    routes: {},
+    keepPopup: false,
+    holdLoans: false,
+    holdFrom: null,
+    renderMs: 0,
+    after: '',
+    extra: '',
+    open: OPEN_SCHEDULE_POPUP,
+    ...overrides,
+  };
+  const config = {
+    loansPath: LOANS_PATH,
+    loans: o.loans,
+    routes: o.routes,
+    collapsed: o.collapsed,
+    keepPopup: o.keepPopup,
+    holdLoans: o.holdLoans,
+    holdFrom: o.holdFrom,
+    renderMs: o.renderMs,
+  };
   return `<!doctype html><html><head><meta charset="utf-8"><title>portal</title></head><body>
-${frame.repeat(options.frames ?? 1)}${options.extra ?? ''}
-<script>window.openSchedule = function (number) {
-  ${options.open ?? OPEN_SCHEDULE_POPUP}
+<nav id="sideMenu">${o.menu}</nav><main id="outlet"></main>${o.extra}
+<script>(function () {
+  var config = ${JSON.stringify(config)};
+  var visits = 0;
+  var held = false;
+  window.menuClicks = [];
+  window.framesAtClick = [];
+  function render() {
+    var path = location.pathname;
+    var submenu = document.getElementById('loansSubmenu');
+    if (submenu && config.collapsed) submenu.style.display = path.indexOf('/OnlineApp/mashkanta/') === 0 ? '' : 'none';
+    if (!config.keepPopup)
+      document.querySelectorAll('.miz-status-notification-container').forEach(function (e) { e.remove(); });
+    if (config.holdLoans && visits) return;
+    if (held) return;
+    if (path === config.holdFrom) held = true;
+    var html = config.routes[path] || '';
+    if (path === config.loansPath) {
+      html = config.loans[Math.min(visits, config.loans.length - 1)];
+      visits += 1;
+    }
+    document.getElementById('outlet').innerHTML = html;
+    ${o.after}
+  }
+  document.addEventListener('click', function (event) {
+    var a = event.target.closest ? event.target.closest('#sideMenu a') : null;
+    if (!a) return;
+    event.preventDefault();
+    var url = new URL(a.href);
+    window.menuClicks.push(url.pathname);
+    window.framesAtClick.push(!!document.querySelector('#outlet iframe'));
+    if (a.hasAttribute('data-dead') || url.pathname === location.pathname) return;
+    history.pushState(null, '', url.pathname);
+    if (config.renderMs) setTimeout(render, config.renderMs);
+    else render();
+  });
+  render();
+})();
+window.openSchedule = function (number) {
+  ${o.open}
 };</script></body></html>`;
 }
 export const PORTAL_MIDDLE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title></title></head><body>

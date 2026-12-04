@@ -10,17 +10,28 @@ import {
 } from '../tests/fixture-browser';
 import * as f from './fixtures/mizrahi-loans';
 import {
+  MIZRAHI_LOANS_SPEC,
   MIZRAHI_SCHEDULE_SPEC,
   type RawGridDocument,
   clickMizrahiGridNext,
   clickMizrahiScheduleLink,
+  extractMizrahiGridDocument,
   parseMizrahiAgorot,
 } from './mizrahi-loans';
-import { type MizrahiLoansOptions, mizrahiLoansOptions, readMizrahiLoans } from './mizrahi-loans-reader';
+import createDebug from 'debug';
+import util from 'util';
+import {
+  type MizrahiLoansOptions,
+  mizrahiLandedAddress,
+  mizrahiLoansOptions,
+  readMizrahiLoans,
+} from './mizrahi-loans-reader';
 
 // The navigation, against a synthetic copy of the portal's frames that the test
 // serves itself. The browser cannot reach any host and every value is invented.
-const LOANS_PATH = '/OnlineApp/mashkanta/legacy/legacy-Loan-P060';
+const { LOANS_PATH, SECTION_PATH, DEPOSITS_PATH, LEAVE_PATH } = f;
+const MIDDLE_PATH = '/OnlineApp/ngOnline/index.html';
+const FX_TITLE = "פירוט הלוואות במט''ח";
 const SCHEDULE_PATH = '/Online/Loan/P512.aspx';
 const A = f.LOAN_A.number;
 const B = f.LOAN_B.number;
@@ -34,9 +45,11 @@ const timing: Partial<MizrahiLoansOptions> = {
 };
 
 interface Routes {
+  // Every document of the application, by its path. The application changes
+  // its route in place, so a document is asked for only when one is loaded.
+  shell: (path: string) => FixtureResponse;
   // `visit` counts the requests for the same address, from 1.
-  top: (visit: number) => FixtureResponse;
-  middle: () => FixtureResponse;
+  middle: (visit: number) => FixtureResponse;
   loans: (visit: number) => FixtureResponse;
   schedule: (loan: string, method: string) => FixtureResponse;
   other: (path: string) => FixtureResponse;
@@ -47,7 +60,7 @@ const pageOne: Partial<f.SchedulePage> = { rows: rowsOne, totals: f.SCHEDULE_A_T
 const pageTwo: Partial<f.SchedulePage> = { ...pageOne, rows: rowsTwo, pagerText: '51 - 60' };
 const swappingA = f.scheduleHtml({ ...pageOne, extra: f.swappingPagerScript([rowsOne, rowsTwo]) });
 const defaults: Routes = {
-  top: () => f.portalTopHtml(),
+  shell: () => f.appShellHtml(),
   middle: () => f.PORTAL_MIDDLE_HTML,
   loans: () => f.loansHtml(),
   schedule: loan => (loan === A ? swappingA : f.scheduleHtml()),
@@ -76,14 +89,38 @@ async function open(overrides: Partial<Routes> = {}): Promise<void> {
   site = await serveFixtures(page, (url, method) => {
     const visit = (visits.get(url.pathname) ?? 0) + 1;
     visits.set(url.pathname, visit);
-    if (url.pathname === '/start') return '<!doctype html><title>start</title>';
-    if (url.pathname === LOANS_PATH) return routes.top(visit);
-    if (url.pathname === '/OnlineApp/ngOnline/index.html') return routes.middle();
+    if (url.pathname === MIDDLE_PATH) return routes.middle(visit);
+    if (url.pathname.startsWith('/OnlineApp/')) return routes.shell(url.pathname);
     if (url.pathname === '/Online/Loan/P060.aspx') return routes.loans(visit);
     if (url.pathname === SCHEDULE_PATH) return routes.schedule(url.searchParams.get('misHalvaa') ?? '', method);
     return routes.other(url.pathname);
   });
-  await page.goto(`${FIXTURE_ORIGIN}/start`);
+  // Where the reads before the loans leave the session: the deposits page.
+  await page.goto(`${FIXTURE_ORIGIN}${DEPOSITS_PATH}`);
+}
+// The application with some of its parts changed.
+const shell = (overrides: Partial<f.AppShell>): Partial<Routes> => ({ shell: () => f.appShellHtml(overrides) });
+// Every menu link clicked, as the path it leads to.
+const menuClicks = () => page.evaluate(() => (window as unknown as { menuClicks: string[] }).menuClicks);
+// For every menu link clicked, whether the route still showed a frame then.
+const framesAtClick = () => page.evaluate(() => (window as unknown as { framesAtClick: boolean[] }).framesAtClick);
+// The menu with one link taken out, or marked so that its click leads nowhere.
+const without = (link: string) => f.MENU_HTML.replace(link, '');
+const dead = (link: string) => f.MENU_HTML.replace(link, link.replace('<a ', '<a data-dead '));
+// What the reader logs, while the body runs.
+async function logged<T>(body: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+  const lines: string[] = [];
+  const log = createDebug.log;
+  const enabled = createDebug.disable();
+  createDebug.log = (...args: unknown[]) => void lines.push(util.format(...args));
+  createDebug.enable('israeli-bank-scrapers:mizrahi-loans');
+  try {
+    return { result: await body(), lines };
+  } finally {
+    createDebug.log = log;
+    createDebug.disable();
+    if (enabled) createDebug.enable(enabled);
+  }
 }
 const read = (overrides: Partial<MizrahiLoansOptions> = {}) => readMizrahiLoans(page, { ...timing, ...overrides });
 const requestsFor = (path: string) => site.requests.filter(request => request.split(' ')[1].startsWith(path));
@@ -110,6 +147,12 @@ interface Seam {
   url?: () => void;
   // Every listener the reader puts on the page or takes off it.
   listen?: (action: 'on' | 'off', type: unknown, handler: unknown) => void;
+  // Calls into the top document as the reader reaches it for the side menu.
+  // Only for a read that ends at the menu: the top document it hands out is a
+  // stand-in, which no other frame names as its parent.
+  menu?: (argument: unknown) => 'fail' | 'hang' | undefined;
+  // Any other call on the page.
+  other?: (key: string) => void;
 }
 // Runs with a clock that the body can push an hour ahead, past any deadline.
 async function withClock<T>(body: (jump: () => void) => Promise<T>): Promise<T> {
@@ -136,49 +179,63 @@ function seamed(seam: Seam): Page {
     });
   const real = page;
   return through(real, key =>
-    key === 'on' || key === 'off'
-      ? (type: never, handler: never) => {
-          seam.listen?.(key, type, handler);
-          return real[key](type, handler);
-        }
-      : key === 'url'
-        ? () => {
-            seam.url?.();
-            return real.url();
-          }
-        : key === 'frames'
-          ? () => {
-              seam.frames?.();
-              return real.frames().map(frame =>
-                through(frame, inner => {
-                  if (inner === 'frameElement')
-                    return () => {
-                      seam.frameElement?.();
-                      return frame.frameElement();
-                    };
-                  if (inner !== 'evaluate') return null;
-                  return (fn: never, argument: never) => {
-                    const verdict = seam.evaluate?.(fn, argument);
-                    if (verdict === 'fail') return Promise.reject(new Error('detached'));
-                    if (verdict === 'hang') return new Promise(() => undefined);
-                    const answered = frame.evaluate(fn, argument);
-                    return verdict
-                      ? answered.then((answer: unknown) => {
-                          verdict(answer);
-                          return answer;
-                        })
-                      : answered;
-                  };
-                }),
-              );
+    seam.menu && key === 'mainFrame'
+      ? () =>
+          through(real.mainFrame(), inner =>
+            inner === 'evaluate'
+              ? (fn: never, argument: never) => {
+                  const verdict = seam.menu?.(argument);
+                  if (verdict === 'fail') return Promise.reject(new Error('detached'));
+                  if (verdict === 'hang') return new Promise(() => undefined);
+                  return real.mainFrame().evaluate(fn, argument);
+                }
+              : null,
+          )
+      : typeof key === 'string' && !['on', 'off', 'url', 'frames'].includes(key) && seam.other
+        ? (seam.other(key), null)
+        : key === 'on' || key === 'off'
+          ? (type: never, handler: never) => {
+              seam.listen?.(key, type, handler);
+              return real[key](type, handler);
             }
-          : null,
+          : key === 'url'
+            ? () => {
+                seam.url?.();
+                return real.url();
+              }
+            : key === 'frames'
+              ? () => {
+                  seam.frames?.();
+                  return real.frames().map(frame =>
+                    through(frame, inner => {
+                      if (inner === 'frameElement')
+                        return () => {
+                          seam.frameElement?.();
+                          return frame.frameElement();
+                        };
+                      if (inner !== 'evaluate') return null;
+                      return (fn: never, argument: never) => {
+                        const verdict = seam.evaluate?.(fn, argument);
+                        if (verdict === 'fail') return Promise.reject(new Error('detached'));
+                        if (verdict === 'hang') return new Promise(() => undefined);
+                        const answered = frame.evaluate(fn, argument);
+                        return verdict
+                          ? answered.then((answer: unknown) => {
+                              verdict(answer);
+                              return answer;
+                            })
+                          : answered;
+                      };
+                    }),
+                  );
+                }
+              : null,
   );
 }
 
 describe('loans with their schedules', () => {
   withBrowser();
-  test('two loans, one with a two-page schedule, each from a freshly loaded page', async () => {
+  test('two loans, one with a two-page schedule, each from the loans page opened through the menu', async () => {
     await open();
     const result = await read();
     expect(result).toMatchObject({
@@ -220,8 +277,15 @@ describe('loans with their schedules', () => {
     expect(first).toMatchObject({ totalPrincipal: 60000, totalInterest: 9607.5, totalPayments: 69607.5 });
     expect(second.payments).toHaveLength(3);
     expect(second).toMatchObject({ totalPrincipal: 3000, totalInterest: 60, totalPayments: 3060 });
-    // One load for the list and the first loan, one more for the second loan.
-    expect(requestsFor(LOANS_PATH)).toHaveLength(2);
+    // The section opens the submenu and the loans link opens the list and the
+    // first loan. The second loan leaves through the sibling link in the
+    // submenu and comes back through the loans link.
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    // No document is ever loaded for the loans address: the route changes in place.
+    expect(requestsFor(LOANS_PATH)).toHaveLength(0);
+    expect(requestsFor(DEPOSITS_PATH)).toHaveLength(1);
+    expect(requestsFor(MIDDLE_PATH)).toHaveLength(2);
+    expect(new URL(page.url()).pathname).toBe(LOANS_PATH);
     expect(requestsFor(SCHEDULE_PATH)).toEqual([
       `GET ${SCHEDULE_PATH}?misHalvaa=${A}`,
       `GET ${SCHEDULE_PATH}?misHalvaa=${B}`,
@@ -239,14 +303,176 @@ describe('loans with their schedules', () => {
     expect(schedules(await read())).toEqual(['reported', 'reported']);
     expect(posts).toBe(1);
   });
+  test('the loans link already on screen is clicked at once, the section is not needed', async () => {
+    await open(shell({ collapsed: false }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+  });
+  test('the section route forwards by itself to the loans route: the loans are read', async () => {
+    const onward = `if (path === '${SECTION_PATH}') { history.replaceState(null, '', '${LOANS_PATH}'); render(); return; }`;
+    await open(shell({ after: onward }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LEAVE_PATH, LOANS_PATH]);
+  });
+  test('without the sibling link on screen, the next loan leaves through the section', async () => {
+    await open(shell({ menu: without(f.LEAVE_LINK_HTML) }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, SECTION_PATH, LOANS_PATH]);
+  });
+  test('the section link only folds the submenu on the loans route: the sibling link is the way off, quickly', async () => {
+    // The sibling link is on screen only once the section link was clicked,
+    // and the section link never changes the route.
+    const menu = dead(f.SECTION_LINK_HTML).replace(
+      `<li>${f.LEAVE_LINK_HTML}</li>`,
+      `<li id="leaveItem" style="display:none">${f.LEAVE_LINK_HTML}</li>`,
+    );
+    const unfold = `<script>document.addEventListener('click', function (e) {
+      if (e.target.closest && e.target.closest('a[href="${SECTION_PATH}"]'))
+        document.getElementById('leaveItem').style.display = '';
+    }, true);</script>`;
+    await open(shell({ menu, collapsed: false, extra: unfold }));
+    const started = Date.now();
+    expect(schedules(await read({ stepMs: 3000 }))).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([LOANS_PATH, SECTION_PATH, LEAVE_PATH, LOANS_PATH]);
+    // The section's click is given the settle time, not a whole step.
+    expect(Date.now() - started).toBeLessThan(2500);
+    await page.close();
+    // With no sibling link at all, the next loan's page is unavailable and named.
+    await open(
+      shell({
+        menu: without(f.LEAVE_LINK_HTML).replace(
+          f.SECTION_LINK_HTML,
+          `<a data-dead href="${SECTION_PATH}">הלוואות ומשכנתאות</a>`,
+        ),
+        collapsed: false,
+      }),
+    );
+    const { result, lines } = await logged(() => read({ stepMs: 400 }));
+    expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+    expect(lines.join('\n')).toContain('loans page for schedule 2: loans-leave-link-missing');
+  });
+  test('loans-document-stale: the loans document read before, still shown after the menu, is not read again', async () => {
+    await open(shell({ holdLoans: true }));
+    const { result, lines } = await logged(() => read({ stepMs: 500 }));
+    expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+    expect(lines.join('\n')).toContain('loans page for schedule 2: loans-document-stale');
+    // The loans link is not clicked while the loans already read are still there.
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH]);
+    expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+  });
+  test('a schedule popup the application keeps through the route change: nothing is clicked for the next loan', async () => {
+    await open(shell({ keepPopup: true }));
+    expect(schedules(await read())).toEqual(['reported', 'schedule-popup-preexisting']);
+    expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+  });
+  test('a route that shows a while after the click is waited for, and the loans link waits for the old list to go', async () => {
+    await open(shell({ renderMs: 300 }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    // The address changes at once and what is shown 300 ms later: the second
+    // click on the loans link came only once the list read before had gone.
+    expect(await framesAtClick()).toEqual([false, false, true, false]);
+  });
+  test('the sibling page on the same grid is no loans list already read: the next loan does not wait for it to go', async () => {
+    const P513_DOC = '/Online/Loan/P513.aspx';
+    await open({
+      ...shell({ routes: { [LEAVE_PATH]: `<iframe src="${P513_DOC}"></iframe>` } }),
+      other: path => (path === P513_DOC ? f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) : null),
+    });
+    const started = Date.now();
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(requestsFor(P513_DOC)).toHaveLength(1);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    // Not a whole step spent waiting for the sibling page to go.
+    expect(Date.now() - started).toBeLessThan(timing.stepMs ?? 0);
+  });
+  describe('the sibling page on the same grid stays until the loans page comes', () => {
+    const P513_DOC = '/Online/Loan/P513.aspx';
+    const sibling = (overrides: Partial<f.AppShell>): Partial<Routes> => ({
+      ...shell({ routes: { [LEAVE_PATH]: `<iframe src="${P513_DOC}"></iframe>` }, ...overrides }),
+      other: path => (path === P513_DOC ? f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) : null),
+    });
+    test('longer than the settle time: it is waited past, never refused, and both schedules are read', async () => {
+      // Each route shows 400 ms after its click, four times the settle time.
+      await open(sibling({ renderMs: 400 }));
+      expect(schedules(await read())).toEqual(['reported', 'reported']);
+      expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    });
+    test('for good: the next loan ends named within the step, nothing of the sibling page is read', async () => {
+      await open(sibling({ holdFrom: LEAVE_PATH }));
+      const started = Date.now();
+      const { result, lines } = await logged(() => read({ stepMs: 600 }));
+      expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+      expect(lines.join('\n')).toContain('loans page for schedule 2: loans-document-stale');
+      expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+      expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+      // About one step for the loans page, not the whole budget.
+      expect(Date.now() - started).toBeLessThan(3000);
+    });
+  });
+  test('loans-document-stale: the loans list already read, shown again after the loans link, is never read twice', async () => {
+    // The application keeps the list it showed. The look for it before the
+    // loans link is clicked again does not see it, as when its frame does not
+    // answer in time, so only the check on the list found after the click is left.
+    await open(shell({ holdLoans: true }));
+    const leaving = () => new URL(page.url()).pathname === LEAVE_PATH;
+    const { result, lines } = await logged(() =>
+      readMizrahiLoans(
+        seamed({
+          evaluate: (fn, argument) =>
+            fn === extractMizrahiGridDocument && argument === MIZRAHI_LOANS_SPEC && leaving() ? 'hang' : undefined,
+        }),
+        { ...timing, stepMs: 500 },
+      ),
+    );
+    expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+    expect(lines.join('\n')).toContain('loans page for schedule 2: loans-document-stale');
+    // This time the loans link was clicked, and the list it showed was refused.
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+    expect(requestsFor(SCHEDULE_PATH)).toHaveLength(1);
+  });
+  test('loans-document-unidentified: a loans document whose beginning cannot be read is never read', async () => {
+    await open();
+    const result = await readMizrahiLoans(
+      seamed({
+        evaluate: (fn, argument) =>
+          fn === extractMizrahiGridDocument && argument === MIZRAHI_LOANS_SPEC
+            ? answer => {
+                delete (answer as RawGridDocument).timeOrigin;
+              }
+            : undefined,
+      }),
+      { ...timing, stepMs: 400 },
+    );
+    expect(result).toEqual(unavailable('loans-document-unidentified'));
+    expect(requestsFor(SCHEDULE_PATH)).toHaveLength(0);
+  });
+  test('the loans link is told apart by where it leads, then by its label', async () => {
+    // A second link on screen to the same address, labelled otherwise: the label
+    // picks. Should the other one be clicked, nothing would navigate.
+    const twin = `<a data-dead href="${LOANS_PATH}">אחר</a>`;
+    await open(shell({ menu: `${twin}${f.MENU_HTML}`, collapsed: false }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    await page.close();
+    // A link with the loans label that leads elsewhere is never taken for it.
+    const decoy = '<a href="/OnlineApp/elsewhere">פירוט הלוואות שקליות</a>';
+    await open(shell({ menu: `${decoy}${without(f.LOANS_LINK_HTML)}` }));
+    expect(await read({ stepMs: 300 })).toEqual(unavailable('loans-menu-link-missing'));
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+    await page.close();
+    // A hidden copy of the link, as a second menu for small screens would be, does not count.
+    const hidden = `<div style="display:none">${f.LOANS_LINK_HTML}</div>`;
+    await open(shell({ menu: `${hidden}${f.MENU_HTML}` }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+  });
   test('a frame beside the loans that never loads costs nothing: the page is not waited for as a whole', async () => {
     await open({
-      top: () => f.portalTopHtml({ extra: '<iframe src="/slow-frame"></iframe>' }),
+      ...shell({ loans: [`${f.LEGACY_FRAME}<iframe src="/slow-frame"></iframe>`] }),
       other: path => (path === '/slow-frame' ? HANG : null),
     });
     const started = Date.now();
     expect(schedules(await read())).toEqual(['reported', 'reported']);
-    // Two loads of the page. Waiting for all its frames would cost a whole step each.
+    // Two visits to the route. Waiting for all its frames would cost a whole step each.
     expect(Date.now() - started).toBeLessThan(1400);
     expect(requestsFor('/slow-frame')).toHaveLength(2);
   });
@@ -274,6 +500,21 @@ describe('loans with their schedules', () => {
     const result = await read({ settleMs: 600 });
     expect(result.status === 'reported' && result.loans).toHaveLength(2);
   });
+  test('a stated "no loans" is believed only once it has held for the whole settle time itself', async () => {
+    // Empty with a total that is not zero, then a total of zero for a while,
+    // then the rows. The zero is seen for 450 ms, less than the settle time.
+    const filled = JSON.stringify(f.loanRowsHtml([f.loanCells(f.LOAN_A), f.loanCells(f.LOAN_B)]));
+    const script = `<script>
+      setTimeout(function () { document.querySelector('#ctl00_ContentPlaceHolder2_lblYitra').textContent = '₪ 0.00'; }, 450);
+      setTimeout(function () {
+        document.querySelector('#ctl00_ContentPlaceHolder2_grvHalv_ctl00').tBodies[0].innerHTML = ${filled};
+        document.querySelector('#ctl00_ContentPlaceHolder2_lblYitra').textContent = ${JSON.stringify(f.LOANS_TOTAL)};
+      }, 900);
+    </script>`;
+    await open({ loans: () => f.loansHtml({ rows: [], total: f.LOANS_TOTAL, extra: script }) });
+    const result = await read({ settleMs: 700 });
+    expect(result.status === 'reported' && result.loans).toHaveLength(2);
+  });
   test('only the first twelve loans are asked for a schedule', async () => {
     const rows = Array.from({ length: 13 }, (_, i) => {
       const number = String(7700000001 + i);
@@ -282,7 +523,8 @@ describe('loans with their schedules', () => {
     await open({ loans: () => f.loansHtml({ rows, total: '₪ 1,300.00' }) });
     expect(schedules(await read())).toEqual([...Array<string>(12).fill('reported'), 'schedule-loan-cap']);
     expect(requestsFor(SCHEDULE_PATH)).toHaveLength(12);
-    expect(requestsFor(LOANS_PATH)).toHaveLength(12);
+    expect(requestsFor(MIDDLE_PATH)).toHaveLength(12);
+    expect(requestsFor(LOANS_PATH)).toHaveLength(0);
   });
 });
 
@@ -299,36 +541,120 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(await reason()).toEqual(unavailable('loans-origin-unexpected'));
     expect(site.requests).toHaveLength(before);
   });
-  test('loans-navigation-rejected: the address answers with an error', async () => {
-    await open({ top: () => ({ status: 404, body: 'not found' }) });
-    expect(await reason()).toEqual(unavailable('loans-navigation-rejected'));
-  });
-  test('loans-navigation-failed: the address does not answer in time', async () => {
-    await open({ top: () => HANG });
-    expect(await reason({ stepMs: 300 })).toEqual(unavailable('loans-navigation-failed'));
-  });
-  test('loans-navigation-redirected: the server or the page itself sends the session elsewhere', async () => {
-    const other = (path: string) => (path === '/OnlineApp/elsewhere' ? '<!doctype html><title>else</title>' : null);
-    await open({ top: () => ({ status: 302, location: '/OnlineApp/elsewhere' }), other });
-    expect(await reason()).toEqual(unavailable('loans-navigation-redirected'));
-    await page.close();
-    await open({ top: () => '<script>location.replace("/OnlineApp/elsewhere")</script>', other });
-    expect(await reason()).toEqual(unavailable('loans-navigation-redirected'));
-  });
-  test('loans-navigation-redirected: a page that leaves a while after it was answered is not waited for', async () => {
-    // The page never finishes loading around a frame that never answers, then goes elsewhere,
-    // to a page that never finishes loading either.
-    const elsewhere = '<!doctype html><title>else</title><iframe src="/slow-frame"></iframe>';
-    const leaving = `<!doctype html><title>portal</title><iframe src="/slow-frame"></iframe>
-<script>setTimeout(function () { location.replace('/OnlineApp/elsewhere'); }, 150);</script>`;
-    await open({
-      top: () => leaving,
-      other: path => (path === '/slow-frame' ? HANG : path === '/OnlineApp/elsewhere' ? elsewhere : null),
-    });
+  test('loans-menu-link-missing: the section opens without the loans link', async () => {
+    await open(shell({ menu: without(f.LOANS_LINK_HTML) }));
     const started = Date.now();
-    expect(await reason({ stepMs: 4000 })).toEqual(unavailable('loans-navigation-redirected'));
-    // Not at the end of the step: as soon as the session has landed elsewhere.
+    expect(await reason({ stepMs: 400 })).toEqual(unavailable('loans-menu-link-missing'));
+    // Looked for until the step was up, and no longer.
+    expect(Date.now() - started).toBeLessThan(1500);
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+    expect(requestsFor(MIDDLE_PATH)).toHaveLength(0);
+  });
+  test('loans-menu-link-hidden: the loans link is never on screen, the section open or not', async () => {
+    const tucked = f.MENU_HTML.replace(f.LOANS_LINK_HTML, `<span style="display:none">${f.LOANS_LINK_HTML}</span>`);
+    await open(shell({ menu: tucked }));
+    expect(await reason({ stepMs: 400 })).toEqual(unavailable('loans-menu-link-hidden'));
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+  });
+  test('loans-menu-link-ambiguous: two links on screen lead to the loans and bear its label', async () => {
+    await open(shell({ menu: `${f.LOANS_LINK_HTML}${f.MENU_HTML}`, collapsed: false }));
+    expect(await reason({ stepMs: 400 })).toEqual(unavailable('loans-menu-link-ambiguous'));
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+  });
+  test('loans-section-link-missing, -hidden, -ambiguous: the submenu cannot be opened, nothing is clicked', async () => {
+    const cases: Array<[string, string]> = [
+      ['loans-section-link-missing', without(f.SECTION_LINK_HTML)],
+      ['loans-section-link-hidden', f.MENU_HTML.replace(f.SECTION_LINK_HTML, `<i hidden>${f.SECTION_LINK_HTML}</i>`)],
+      ['loans-section-link-ambiguous', `${f.SECTION_LINK_HTML}${f.MENU_HTML}`],
+    ];
+    for (const [code, menu] of cases) {
+      await open(shell({ menu }));
+      expect(await reason({ stepMs: 300 })).toEqual(unavailable(code));
+      expect(await menuClicks()).toEqual([]);
+      await page.close();
+    }
+  });
+  test('loans-menu-not-navigated: a click on the loans link that leads nowhere costs one step and no more', async () => {
+    await open(shell({ menu: dead(f.LOANS_LINK_HTML) }));
+    const started = Date.now();
+    expect(await reason({ stepMs: 500 })).toEqual(unavailable('loans-menu-not-navigated'));
+    expect(Date.now() - started).toBeLessThan(1500);
+    // Clicked once: a click is never repeated.
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH]);
+    expect(new URL(page.url()).pathname).toBe(SECTION_PATH);
+    await page.close();
+    // The same for the section link.
+    await open(shell({ menu: dead(f.SECTION_LINK_HTML) }));
+    expect(await reason({ stepMs: 500 })).toEqual(unavailable('loans-menu-not-navigated'));
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+  });
+  test('loans-menu-not-navigated: the whole read stays inside its budget when the click leads nowhere', async () => {
+    await open(shell({ menu: dead(f.LOANS_LINK_HTML) }));
+    const started = Date.now();
+    // The step is longer than the whole budget: the budget ends it.
+    expect(await reason({ budgetMs: 600, stepMs: 5000 })).toEqual(unavailable('budget-exhausted'));
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+  test('a link that opens another tab, or leads to another origin, is never the loans link', async () => {
+    const elsewhere = [
+      f.LOANS_LINK_HTML.replace('<a ', '<a target="_blank" '),
+      f.LOANS_LINK_HTML.replace(`href="${LOANS_PATH}"`, `href="https://other.example.invalid${LOANS_PATH}"`),
+    ];
+    for (const link of elsewhere) {
+      await open(shell({ menu: f.MENU_HTML.replace(f.LOANS_LINK_HTML, link) }));
+      expect(await read({ stepMs: 300 })).toEqual(unavailable('loans-menu-link-missing'));
+      expect(await menuClicks()).toEqual([SECTION_PATH]);
+      await page.close();
+    }
+  });
+  test('nothing in the menu is clicked once the time is up', async () => {
+    await open();
+    // The time runs out at the look for the outage notice, right before the first click.
+    let looks = 0;
+    const result = await withClock(jump =>
+      readMizrahiLoans(
+        seamed({
+          frames: () => {
+            looks += 1;
+            if (looks === 1) jump();
+          },
+        }),
+        timing,
+      ),
+    );
+    expect(result).toEqual(unavailable('budget-exhausted'));
+    expect(await menuClicks()).toEqual([]);
+  });
+  test('loans-menu-click-failed: the call that clicks fails, and is not tried again', async () => {
+    await open();
+    let clicks = 0;
+    const result = await readMizrahiLoans(
+      seamed({
+        menu: argument => {
+          if (!(argument as { click: boolean }).click) return undefined;
+          clicks += 1;
+          return 'fail';
+        },
+      }),
+      timing,
+    );
+    expect(result).toEqual(unavailable('loans-menu-click-failed'));
+    expect(clicks).toBe(1);
+  });
+  test('the reader never loads a page itself and never listens to the page', async () => {
+    await open();
+    const touched = new Set<string>();
+    const listened: unknown[] = [];
+    const watched = seamed({
+      other: key => void touched.add(key),
+      listen: (action, type) => void listened.push(`${action} ${String(type)}`),
+    });
+    expect(schedules(await readMizrahiLoans(watched, timing))).toEqual(['reported', 'reported']);
+    expect([...touched].filter(key => ['goto', 'reload', 'goBack', 'goForward', 'setContent'].includes(key))).toEqual(
+      [],
+    );
+    expect(listened).toEqual([]);
+    expect(requestsFor(LOANS_PATH)).toHaveLength(0);
   });
   test('loans-frame-missing: the page loads without the loans document', async () => {
     await open({ middle: () => '<!doctype html><title></title><p>empty</p>' });
@@ -341,7 +667,7 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(await reason()).toEqual(unavailable('loans-frame-foreign-origin'));
   });
   test('two-frames-matched: two frames hold a loans document', async () => {
-    await open({ top: () => f.portalTopHtml({ frames: 2 }) });
+    await open(shell({ loans: [f.LEGACY_FRAME.repeat(2)] }));
     expect(await reason()).toEqual(unavailable('two-frames-matched'));
   });
   test('loans-document-not-ready: the loans document never finishes loading', async () => {
@@ -358,6 +684,13 @@ describe('the loans list is unavailable, with its reason', () => {
     await open({ loans: () => f.loansHtml({ title: 'אחר' }) });
     expect(await reason()).toEqual(unavailable('loans-title-mismatch'));
     expect(requestsFor(SCHEDULE_PATH)).toHaveLength(0);
+    await page.close();
+    // The sibling page of foreign-currency loans, on the same grid, is never the shekel list.
+    await open({ loans: () => f.loansHtml({ title: FX_TITLE, heading: FX_TITLE }) });
+    expect(await reason()).toEqual(unavailable('loans-title-mismatch'));
+    await page.close();
+    await open({ loans: () => f.loansHtml({ heading: FX_TITLE }) });
+    expect(await reason()).toEqual(unavailable('loans-heading-mismatch'));
   });
   test('budget-exhausted: the time is up before anything was asked for, and nothing is requested', async () => {
     await open();
@@ -368,13 +701,11 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(site.requests).toHaveLength(before);
   });
   test('budget-exhausted: a page whose calls never return costs the budget and no more', async () => {
+    const never = () => new Promise(() => undefined);
     const stuck = {
-      url: () => `${FIXTURE_ORIGIN}/start`,
-      goto: () => new Promise(() => undefined),
-      frames: () => [],
-      mainFrame: () => null,
-      on: () => undefined,
-      off: () => undefined,
+      url: () => `${FIXTURE_ORIGIN}${DEPOSITS_PATH}`,
+      frames: () => [{ url: () => `${FIXTURE_ORIGIN}${DEPOSITS_PATH}`, evaluate: never }],
+      mainFrame: () => ({ evaluate: never }),
     } as unknown as Page;
     const started = Date.now();
     const result = await readMizrahiLoans(stuck, { ...timing, budgetMs: 200 });
@@ -384,7 +715,12 @@ describe('the loans list is unavailable, with its reason', () => {
   test('without options the only origin read is the bank application, and a stand-in page is never navigated', async () => {
     const visited: string[] = [];
     const at = (url: string) =>
-      ({ url: () => url, goto: (to: string) => visited.push(to), frames: () => [] }) as unknown as Page;
+      ({
+        url: () => url,
+        goto: (to: string) => visited.push(to),
+        frames: () => [],
+        mainFrame: () => ({ evaluate: (_: unknown, argument: unknown) => visited.push(JSON.stringify(argument)) }),
+      }) as unknown as Page;
     expect(await readMizrahiLoans(at('https://www.mizrahi-tefahot.co.il/login/index.html'))).toEqual(
       unavailable('loans-origin-unexpected'),
     );
@@ -414,92 +750,160 @@ describe('the loans list is unavailable, with its reason', () => {
   });
 });
 
-describe('a redirect is a step on the way, never the answer', () => {
+describe('a redirect is named, and where it landed is logged without its query or fragment', () => {
   withBrowser();
-  // The poll of the real reader, and answers that come before, between and after its polls.
-  const delays = [0, 100, 300, 800];
-  const slowly = (body: string, delayMs: number): FixtureResponse => ({ status: 200, body, delayMs });
-  const LOGIN = '/login/index.html';
-  const login = (delayMs: number) => (path: string) =>
-    path === LOGIN ? slowly('<!doctype html><title>login</title>', delayMs) : null;
-  test.each(delays)('redirect to the loans address itself, answered %d ms later: the loans are read', async delayMs => {
-    await open({
-      top: visit =>
-        visit % 2 ? { status: 302, location: `${LOANS_PATH}?session=1` } : slowly(f.portalTopHtml(), delayMs),
-    });
-    expect(schedules(await read({ pollMs: 200 }))).toEqual(['reported', 'reported']);
-    expect(requestsFor(LOANS_PATH)).toHaveLength(4);
+  const SECRET = 'session=invented-secret-0001';
+  const FRAGMENT = 'invented-fragment';
+  const LOGOUT = '/especially-for-you/';
+  const logoutPage = (path: string) =>
+    path === LOGOUT ? '<!doctype html><title>bye</title><p>יציאה מהחשבון בהצלחה</p>' : null;
+  // The log lines that say where the session landed.
+  const landings = (lines: string[]) => lines.filter(line => line.includes('loans navigation landed on'));
+  test('the loans click leaves the application for a page of its own: redirected at once, the path alone logged', async () => {
+    const leave = `if (path === '${LOANS_PATH}') location.replace('${LOGOUT}?${SECRET}#${FRAGMENT}');`;
+    await open({ ...shell({ after: leave }), other: logoutPage });
+    const started = Date.now();
+    const { result, lines } = await logged(() => read({ stepMs: 4000 }));
+    expect(result).toEqual(unavailable('loans-navigation-redirected'));
+    // Not at the end of the step: as soon as the session has settled elsewhere.
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(landings(lines)).toHaveLength(1);
+    expect(landings(lines)[0]).toContain(`loans navigation landed on ${FIXTURE_ORIGIN}${LOGOUT}`);
+    const all = lines.join('\n');
+    expect(all).not.toContain('invented-secret');
+    expect(all).not.toContain(FRAGMENT);
+    expect(all).not.toContain('יציאה');
+    expect(landings(lines)[0]).not.toMatch(/[?#]/);
   });
-  test.each(delays)('redirect to a login page, answered %d ms later: loans-navigation-redirected', async delayMs => {
-    await open({ top: () => ({ status: 302, location: LOGIN }), other: login(delayMs) });
-    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
-    expect(requestsFor('/OnlineApp/ngOnline')).toHaveLength(0);
+  test('the application routes the click elsewhere in itself, with a query and a fragment: redirected, path alone logged', async () => {
+    const reroute = `if (path === '${LOANS_PATH}') history.replaceState(null, '', '/OnlineApp/home?${SECRET}#${FRAGMENT}');`;
+    await open(shell({ after: reroute }));
+    const { result, lines } = await logged(() => read());
+    expect(result).toEqual(unavailable('loans-navigation-redirected'));
+    expect(landings(lines)).toEqual([expect.stringContaining(`landed on ${FIXTURE_ORIGIN}/OnlineApp/home`)]);
+    expect(lines.join('\n')).not.toMatch(/invented-secret|invented-fragment/);
   });
-  test('a chain of redirects is followed to its end, wherever that is', async () => {
-    const hops = (last: FixtureResponse) => (visit: number) =>
-      visit % 3 === 1
-        ? { status: 301, location: `${LOANS_PATH}?hop=1` }
-        : visit % 3 === 2
-          ? { status: 307, location: `${LOANS_PATH}?hop=2` }
-          : last;
-    await open({ top: hops(slowly(f.portalTopHtml(), 300)) });
-    expect(schedules(await read({ pollMs: 200 }))).toEqual(['reported', 'reported']);
-    await page.close();
-    await open({ top: hops({ status: 302, location: LOGIN }), other: login(300) });
-    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
+  test('the session leaves the loans route while the list is looked for: redirected at once', async () => {
+    const later = `if (path === '${LOANS_PATH}') setTimeout(function () { location.replace('about:blank#${FRAGMENT}'); }, 150);`;
+    // The route holds no list, only a frame that never loads, so the list is still looked for.
+    await open({
+      ...shell({ after: later, loans: ['<iframe src="/slow-frame"></iframe>'] }),
+      other: path => (path === '/slow-frame' ? HANG : null),
+    });
+    const started = Date.now();
+    const { result, lines } = await logged(() => read({ stepMs: 4000 }));
+    expect(result).toEqual(unavailable('loans-navigation-redirected'));
+    expect(Date.now() - started).toBeLessThan(2000);
+    // Not a web address: its scheme alone.
+    expect(landings(lines)).toEqual([expect.stringContaining('landed on about:')]);
+    expect(lines.join('\n')).not.toContain(FRAGMENT);
   });
-  test('the final answer is judged: an error at the loans address is rejected, an error elsewhere is redirected', async () => {
-    await open({
-      top: visit =>
-        visit % 2 ? { status: 302, location: `${LOANS_PATH}?session=1` } : { status: 500, body: 'error', delayMs: 300 },
-    });
-    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-rejected'));
-    await page.close();
-    await open({
-      top: () => ({ status: 302, location: LOGIN }),
-      other: path => (path === LOGIN ? { status: 500, body: 'error', delayMs: 300 } : null),
-    });
-    expect(await read({ pollMs: 200 })).toEqual(unavailable('loans-navigation-redirected'));
+  test('the loans page for the next loan lands elsewhere: that schedule is unavailable, the rest stands', async () => {
+    const second = `if (path === '${LOANS_PATH}' && visits === 2) location.replace('${LOGOUT}?${SECRET}');`;
+    await open({ ...shell({ after: second }), other: logoutPage });
+    const { result, lines } = await logged(() => read());
+    expect(schedules(result)).toEqual(['reported', 'schedule-loans-page-unavailable']);
+    expect(landings(lines)).toEqual([expect.stringContaining(`landed on ${FIXTURE_ORIGIN}${LOGOUT}`)]);
+    expect(lines.join('\n')).not.toContain('invented-secret');
   });
-  test('only the page answers for the page: a frame beside the loans that fails or redirects changes nothing', async () => {
-    await open({
-      top: () =>
-        f.portalTopHtml({ extra: '<iframe src="/broken-frame"></iframe><iframe src="/moved-frame"></iframe>' }),
-      other: path =>
-        path === '/broken-frame'
-          ? { status: 500, body: 'error' }
-          : path === '/moved-frame'
-            ? { status: 302, location: LOGIN }
-            : login(0)(path),
-    });
+  test('the address logged for a landing keeps the origin and the path, and nothing else', () => {
+    expect(mizrahiLandedAddress('https://bank.example.invalid/a/b/?x=1&y=2#frag')).toBe(
+      'https://bank.example.invalid/a/b/',
+    );
+    expect(mizrahiLandedAddress('https://user:pw@bank.example.invalid:8443/p?q#h')).toBe(
+      'https://bank.example.invalid:8443/p',
+    );
+    expect(mizrahiLandedAddress('about:blank#frag')).toBe('about:');
+    expect(mizrahiLandedAddress('data:text/html,invented-secret')).toBe('data:');
+    expect(mizrahiLandedAddress('chrome-error://chromewebdata/')).toBe('chrome-error:');
+    expect(mizrahiLandedAddress('not an address')).toBe('unreadable');
+    // A path segment with a digit in it may name a session or an account.
+    expect(mizrahiLandedAddress('https://bank.example.invalid/acct/123456/view/s9x/')).toBe(
+      'https://bank.example.invalid/acct/:id/view/:id/',
+    );
+    // The application's own routes that the reader knows are logged as they are.
+    for (const known of [LOANS_PATH, LEAVE_PATH, SECTION_PATH])
+      expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}${known}?s=1#h`)).toBe(`${FIXTURE_ORIGIN}${known}`);
+    // Any other segment with a digit is not, a look-alike of a known one included.
+    expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}/OnlineApp/mashkanta/legacy/legacy-Loan-P999`)).toBe(
+      `${FIXTURE_ORIGIN}/OnlineApp/mashkanta/legacy/:id`,
+    );
+    expect(mizrahiLandedAddress(`${FIXTURE_ORIGIN}/OnlineApp/legacy-Loan-P060x/7`)).toBe(
+      `${FIXTURE_ORIGIN}/OnlineApp/:id/:id`,
+    );
+  });
+  test('a landing on a path with an id in it is logged without the id', async () => {
+    const leave = `if (path === '${LOANS_PATH}') history.replaceState(null, '', '/OnlineApp/account/40400404/home');`;
+    await open(shell({ after: leave }));
+    const { result, lines } = await logged(() => read());
+    expect(result).toEqual(unavailable('loans-navigation-redirected'));
+    expect(lines.join('\n')).toContain(`landed on ${FIXTURE_ORIGIN}/OnlineApp/account/:id/home`);
+    expect(lines.join('\n')).not.toContain('40400404');
+  });
+});
+
+describe('the bank says its site is unavailable', () => {
+  withBrowser();
+  const BANNER = 'לתשומת ליבך, האתר אינו זמין כעת. אנו פועלים על מנת להחזירו לפעילות תקינה בהקדם';
+  const withBanner = `<!doctype html><html><head><meta charset="utf-8"><title></title></head><body>
+<div class="notice">${BANNER}</div></body></html>`;
+  test('loans-site-unavailable: the notice in the legacy frame, where the loans would be', async () => {
+    await open({ middle: () => withBanner });
+    const started = Date.now();
+    expect(await read({ stepMs: 4000 })).toEqual(unavailable('loans-site-unavailable'));
+    // Said at once, not after the step.
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(requestsFor('/Online/Loan/P060.aspx')).toHaveLength(0);
+  });
+  test('loans-site-unavailable: the notice on the page, and the loans link leads nowhere', async () => {
+    const routes = { [SECTION_PATH]: `<p>${BANNER}</p>` };
+    await open(shell({ menu: dead(f.LOANS_LINK_HTML), routes }));
+    expect(await read({ stepMs: 4000 })).toEqual(unavailable('loans-site-unavailable'));
+    // Seen before the loans link was clicked.
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+  });
+  test('loans-site-unavailable: the notice beside a list that would read whole', async () => {
+    await open(shell({ loans: [`${f.LEGACY_FRAME}<p>${BANNER.replace(/ /g, '\u00a0')}</p>`] }));
+    expect(await read()).toEqual(unavailable('loans-site-unavailable'));
+  });
+  test('the notice where it is not shown, or in a frame whose address is not on the bank application, is not the bank saying so', async () => {
+    // Not displayed, folded to no height, fully transparent, and in an inline
+    // srcdoc frame, whose address is about:srcdoc.
+    const unseen = [
+      `<p style="display:none">${BANNER}</p>`,
+      `<div style="height:0;overflow:hidden"><p>${BANNER}</p></div>`,
+      `<p style="opacity:0">${BANNER}</p>`,
+      `<iframe srcdoc="<p>${BANNER}</p>"></iframe>`,
+    ];
+    await open(shell({ loans: [`${f.LEGACY_FRAME}${unseen.join('')}`] }));
     expect(schedules(await read())).toEqual(['reported', 'reported']);
-    expect(requestsFor('/broken-frame')).toHaveLength(2);
-    expect(requestsFor(LOGIN)).toHaveLength(2);
   });
-  const endings: Array<[string, Partial<Routes>, Partial<MizrahiLoansOptions>]> = [
-    ['reported', {}, {}],
-    ['loans-navigation-rejected', { top: () => ({ status: 404, body: 'not found' }) }, {}],
-    ['loans-navigation-failed', { top: () => HANG }, { stepMs: 300 }],
-    ['loans-navigation-redirected', { top: () => ({ status: 302, location: LOGIN }), other: login(0) }, {}],
-    ['budget-exhausted', { middle: () => '<!doctype html><title></title>' }, { budgetMs: 400 }],
-  ];
-  test.each(endings)('the reader stops listening to the page when it returns: %s', async (ending, routes, options) => {
-    await open(routes);
-    const listening = new Set<unknown>();
-    let listened = 0;
-    const watched = seamed({
-      listen: (action, type, handler) => {
-        if (type !== 'response') return;
-        if (action === 'off') listening.delete(handler);
-        else {
-          listening.add(handler);
-          listened += 1;
-        }
-      },
-    });
-    expect(schedules(await readMizrahiLoans(watched, { ...timing, ...options }))[0]).toBe(ending);
-    expect(listened).toBeGreaterThan(0);
-    expect(listening.size).toBe(0);
+  test('the notice folded or transparent is not counted, the same notice shown is', async () => {
+    for (const [style, expected] of [
+      ['height:0;overflow:hidden', 'reported'],
+      ['opacity:0', 'reported'],
+      ['', 'loans-site-unavailable'],
+    ]) {
+      await open(shell({ loans: [`${f.LEGACY_FRAME}<div style="${style}"><p>${BANNER}</p></div>`] }));
+      expect(schedules(await read())[0]).toBe(expected);
+      await page.close();
+    }
+  });
+  test('loans-site-unavailable: the notice appears after the loans link was clicked, and the route stays', async () => {
+    // Said as soon as it shows, not after the step as a click that led nowhere.
+    const notice = `<script>document.addEventListener('click', function (e) {
+      if (e.target.closest && e.target.closest('a[href="${LOANS_PATH}"]'))
+        document.body.insertAdjacentHTML('beforeend', '<p>${BANNER}</p>');
+    }, true);</script>`;
+    await open(shell({ menu: dead(f.LOANS_LINK_HTML), extra: notice }));
+    const started = Date.now();
+    expect(await read({ stepMs: 4000 })).toEqual(unavailable('loans-site-unavailable'));
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH]);
+  });
+  test('the notice when the next loan comes back: that schedule is unavailable, the rest stands', async () => {
+    await open({ middle: visit => (visit === 1 ? f.PORTAL_MIDDLE_HTML : withBanner) });
+    expect(schedules(await read())).toEqual(['reported', 'schedule-loans-page-unavailable']);
   });
 });
 
@@ -519,24 +923,24 @@ describe('one schedule is unavailable, the list and the other schedule are not',
     return first;
   };
   test('schedule-popup-missing: the click opens nothing', async () => {
-    expect(await forA({ top: () => f.portalTopHtml({ open: onlyFor(A, '') }) })).toBe('schedule-popup-missing');
+    expect(await forA(shell({ open: onlyFor(A, '') }))).toBe('schedule-popup-missing');
   });
   test('schedule-popup-loan-mismatch: the popup is another loan', async () => {
     const open = f.OPEN_SCHEDULE_POPUP.replace("' + number", `${B}'`);
-    expect(await forA({ top: () => f.portalTopHtml({ open: onlyFor(A, open) }) })).toBe('schedule-popup-loan-mismatch');
+    expect(await forA(shell({ open: onlyFor(A, open) }))).toBe('schedule-popup-loan-mismatch');
   });
   test('schedule-popup-url-unexpected: the popup is some other document', async () => {
     const open = f.OPEN_SCHEDULE_POPUP.replace('P512.aspx', 'P513.aspx');
     expect(
       await forA({
-        top: () => f.portalTopHtml({ open: onlyFor(A, open) }),
+        ...shell({ open: onlyFor(A, open) }),
         other: path => (path === '/Online/Loan/P513.aspx' ? f.scheduleHtml() : null),
       }),
     ).toBe('schedule-popup-url-unexpected');
   });
   test('two-frames-matched: the click opens two popups', async () => {
     const twice = `${f.OPEN_SCHEDULE_POPUP} (function () { ${f.OPEN_SCHEDULE_POPUP} })();`;
-    expect(await forA({ top: () => f.portalTopHtml({ open: onlyFor(A, twice) }) })).toBe('two-frames-matched');
+    expect(await forA(shell({ open: onlyFor(A, twice) }))).toBe('two-frames-matched');
   });
   test('schedule-popup-misplaced: the popup is not a frame of the top document', async () => {
     const inside = `<a href="#" onclick="var p = document.createElement('iframe'); p.name = 'sharedPopup'; p.src = '${SCHEDULE_PATH}?misHalvaa=${A}'; document.body.appendChild(p); return false;">לוח סילוקין</a>`;
@@ -548,7 +952,7 @@ describe('one schedule is unavailable, the list and the other schedule are not',
   });
   test('schedule-popup-preexisting: a popup is already open before anything is clicked', async () => {
     const stale = `<iframe name="sharedPopup" src="${SCHEDULE_PATH}?misHalvaa=${A}"></iframe>`;
-    expect(await forA({ top: visit => f.portalTopHtml(visit === 1 ? { extra: stale } : {}) })).toBe(
+    expect(await forA(shell({ loans: [`${f.LEGACY_FRAME}${stale}`, f.LEGACY_FRAME] }))).toBe(
       'schedule-popup-preexisting',
     );
   });
@@ -851,8 +1255,9 @@ describe('the time budget holds', () => {
     const result = await read({ budgetMs: NaN, stepMs: NaN, backstopMs: undefined });
     expect(schedules(result)).toEqual(['reported', 'reported']);
     await page.close();
-    await open({ top: () => ({ status: 404, body: 'not found' }) });
-    expect(await read({ budgetMs: undefined, stepMs: NaN })).toEqual(unavailable('loans-navigation-rejected'));
+    // A read that ends early: the bank's outage notice where the loans would be.
+    await open({ middle: () => '<!doctype html><meta charset="utf-8"><p>האתר אינו זמין כעת</p>' });
+    expect(await read({ budgetMs: undefined, stepMs: NaN })).toEqual(unavailable('loans-site-unavailable'));
     expect(Date.now() - started).toBeLessThan(4000);
   });
   test('nothing goes on looking at the page behind a result the backstop handed over', async () => {
@@ -977,10 +1382,10 @@ describe('a later schedule is unavailable', () => {
         f.loansHtml({ rows: [f.loanCells(f.LOAN_A), f.loanCells({ ...f.LOAN_B, link: '<a href="#">פרטים</a>' })] }),
     });
     expect(schedules(await read())).toEqual(['reported', 'schedule-link-missing']);
-    expect(requestsFor(LOANS_PATH)).toHaveLength(1);
+    expect(requestsFor(MIDDLE_PATH)).toHaveLength(1);
   });
   test('schedule-loans-page-unavailable: the loans page does not come back for the next loan', async () => {
-    await open({ top: visit => (visit === 1 ? f.portalTopHtml() : { status: 500, body: 'error' }) });
+    await open({ middle: visit => (visit === 1 ? f.PORTAL_MIDDLE_HTML : { status: 500, body: 'error' }) });
     expect(schedules(await read())).toEqual(['reported', 'schedule-loans-page-unavailable']);
   });
   test('schedule-loan-row-missing: the loan is gone from the reloaded list', async () => {
