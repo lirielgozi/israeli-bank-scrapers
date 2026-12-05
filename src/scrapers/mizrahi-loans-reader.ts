@@ -513,7 +513,8 @@ async function openLoansPage(run: Run): Promise<Opened> {
     const from = appPath(run);
     const section = await clickMenuLink(run, SECTION_LINK, SECTION_REASONS);
     if (section) return fail(section);
-    // A click on the section the session is already in need not move it.
+    // A click on the section the session is already in need not move it, so
+    // its route is not waited for (the wait would also end at once there).
     if (!reaches([SECTION_ROUTES], from)) {
       // The section may forward to the loans route by itself, or to another
       // page of the section. Every check on the loans document holds as for a

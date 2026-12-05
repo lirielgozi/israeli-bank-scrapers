@@ -329,6 +329,18 @@ describe('loans with their schedules', () => {
     expect(schedules(await read())).toEqual(['reported', 'reported']);
     expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
   });
+  test('without the sibling link, the next loan leaves through the section, which forwards below its own address', async () => {
+    const below = `if (path === '${SECTION_PATH}') history.replaceState(null, '', '${SECTION_PATH}/maslolim');`;
+    await open(shell({ after: below, menu: without(f.LEAVE_LINK_HTML) }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, SECTION_PATH, LOANS_PATH]);
+  });
+  test('a route whose name only begins with the section name is not the section', async () => {
+    const other = `if (path === '${SECTION_PATH}') history.replaceState(null, '', '${SECTION_PATH}-other');`;
+    await open(shell({ after: other }));
+    expect(await read({ stepMs: 800 })).toEqual(unavailable('loans-navigation-redirected'));
+    expect(await menuClicks()).toEqual([SECTION_PATH]);
+  });
   test('the section route forwards by itself to the loans route: the loans are read', async () => {
     const onward = `if (path === '${SECTION_PATH}') { history.replaceState(null, '', '${LOANS_PATH}'); render(); return; }`;
     await open(shell({ after: onward }));
