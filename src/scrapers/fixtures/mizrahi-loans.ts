@@ -427,5 +427,7 @@ window.openSchedule = function (number) {
   ${o.open}
 };</script></body></html>`;
 }
-export const PORTAL_MIDDLE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title></title></head><body>
+// The application's frame around the loans page copies that page's title, as
+// observed, with no heading and no grid of its own.
+export const PORTAL_MIDDLE_HTML = `<!doctype html><html><head><meta charset="utf-8"><title>פירוט הלוואות שקליות</title></head><body>
 <iframe id="contentFrame" name="contentFrame" class="sky-frame" src="/Online/Loan/P060.aspx"></iframe></body></html>`;
