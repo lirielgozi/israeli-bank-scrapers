@@ -334,12 +334,11 @@ export type MizrahiLoansParse =
 
 // Whether a document is the loans page at all. Everything else about it is
 // judged by parseMizrahiLoansDocument, which names what is wrong with it.
+// The title alone never makes a document a candidate: the application's own
+// frame around the loans page copies its title, with no heading and no grid
+// (observed 2026-12-05). Only the page that holds the grid or the heading is.
 export function isMizrahiLoansDocument(raw: RawGridDocument): boolean {
-  return (
-    raw.containers > 0 ||
-    cleanMizrahiText(raw.title) === MIZRAHI_LOANS_TITLE ||
-    raw.headings.some(heading => cleanMizrahiText(heading) === MIZRAHI_LOANS_TITLE)
-  );
+  return raw.containers > 0 || raw.headings.some(heading => cleanMizrahiText(heading) === MIZRAHI_LOANS_TITLE);
 }
 
 function parseLoanRow(row: RawGridRow): MizrahiLoanRow | MizrahiLoansReason {

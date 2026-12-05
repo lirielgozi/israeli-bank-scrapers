@@ -407,6 +407,16 @@ async function clickMenuLink(
 }
 
 type Moved = { ok: true; path: string } | { ok: false; reason: MizrahiLoansReason };
+// The section's own route and every route below it. The section link was seen
+// to forward to a page of the section below its own address.
+const SECTION_ROUTES = `${SECTION_LINK.path}/*`;
+// Whether a path is one of these: a path as it is, or one ending in '/*' for
+// that path and every path below it.
+const reaches = (wanted: string[], path: string | null): boolean =>
+  path !== null &&
+  wanted.some(want =>
+    want.endsWith('/*') ? path === want.slice(0, -2) || path.startsWith(want.slice(0, -1)) : path === want,
+  );
 
 // After a click on a menu link: waits for the page's address to become one of
 // these paths of the application, for the step's time or a shorter bound.
@@ -426,7 +436,7 @@ async function waitForPath(
   for (;;) {
     const path = appPath(run);
     if (path === null) return fail(redirected(run));
-    if (wanted.includes(path)) return { ok: true, path };
+    if (reaches(wanted, path)) return { ok: true, path };
     if (await siteUnavailable(run)) return fail('loans-site-unavailable');
     if (settled(path !== from ? path : null)) return fail(redirected(run));
     if (Date.now() >= until) break;
@@ -447,7 +457,7 @@ async function leaveLoansPage(run: Run): Promise<MizrahiLoansReason | null> {
   if ((await menuLink(run, LEAVE_LINK, false)) !== 'shown') {
     const section = await clickMenuLink(run, SECTION_LINK, SECTION_REASONS);
     if (section) return section;
-    const moved = await waitForPath(run, [SECTION_LINK.path], from, run.options.settleMs);
+    const moved = await waitForPath(run, [SECTION_ROUTES], from, run.options.settleMs);
     if (moved.ok) return null;
     if (moved.reason !== 'loans-menu-not-navigated') return moved.reason;
   }
@@ -504,10 +514,11 @@ async function openLoansPage(run: Run): Promise<Opened> {
     const section = await clickMenuLink(run, SECTION_LINK, SECTION_REASONS);
     if (section) return fail(section);
     // A click on the section the session is already in need not move it.
-    if (from !== SECTION_LINK.path) {
-      // The section may forward to the loans route by itself. Every check on
-      // the loans document holds as for a click on the loans link.
-      const moved = await waitForPath(run, [SECTION_LINK.path, LOANS_PATH], from);
+    if (!reaches([SECTION_ROUTES], from)) {
+      // The section may forward to the loans route by itself, or to another
+      // page of the section. Every check on the loans document holds as for a
+      // click on the loans link.
+      const moved = await waitForPath(run, [SECTION_ROUTES, LOANS_PATH], from);
       if (!moved.ok) return fail(moved.reason);
       if (moved.path === LOANS_PATH) return findLoansDocument(run);
     }

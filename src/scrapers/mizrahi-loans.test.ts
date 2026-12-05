@@ -254,6 +254,13 @@ describe('loans document', () => {
     });
   });
 
+  test('the title alone does not make a candidate, the heading or the grid does', async () => {
+    // The application's frame around the loans page: the title copied, nothing else.
+    await page.setContent('<title>פירוט הלוואות שקליות</title><iframe></iframe>');
+    expect(isMizrahiLoansDocument(await page.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC))).toBe(false);
+    expect(isMizrahiLoansDocument({ ...(await loansRaw()), containers: 0 })).toBe(true);
+    expect(isMizrahiLoansDocument({ ...(await loansRaw()), headings: [], title: '' })).toBe(true);
+  });
   test('a document that is not the loans page is not a candidate', async () => {
     await page.setContent('<title>עובר ושב</title><h1 id="titleDiv">עובר ושב</h1><table><tr><td>1</td></tr></table>');
     expect(isMizrahiLoansDocument(await page.evaluate(extractMizrahiGridDocument, MIZRAHI_LOANS_SPEC))).toBe(false);

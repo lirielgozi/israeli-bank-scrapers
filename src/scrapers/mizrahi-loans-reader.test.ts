@@ -308,6 +308,27 @@ describe('loans with their schedules', () => {
     expect(schedules(await read())).toEqual(['reported', 'reported']);
     expect(await menuClicks()).toEqual([LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
   });
+  test('the frame around the loans page copies its title: it is not a second loans page', async () => {
+    // The fixture's frame around the loans page carries the loans title, as the bank's does.
+    expect(f.PORTAL_MIDDLE_HTML).toContain('<title>פירוט הלוואות שקליות</title>');
+    await open();
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+  });
+  test('the frame around the loans page while the page in it is still loading is not read, not even as no loans', async () => {
+    // The page in it answers after ten settle times.
+    await open({ loans: () => ({ status: 200, body: f.loansHtml(), delayMs: 1000 }) });
+    expect(schedules(await read({ settleMs: 100, stepMs: 4000 }))).toEqual(['reported', 'reported']);
+    await page.close();
+    // The page in it never comes.
+    await open({ loans: () => HANG });
+    expect(await read({ stepMs: 600 })).toEqual(unavailable('loans-frame-missing'));
+  });
+  test('the section link forwards to a page of the section below its own address: the loans link is clicked there', async () => {
+    const below = `if (path === '${SECTION_PATH}') history.replaceState(null, '', '${SECTION_PATH}/maslolim');`;
+    await open(shell({ after: below }));
+    expect(schedules(await read())).toEqual(['reported', 'reported']);
+    expect(await menuClicks()).toEqual([SECTION_PATH, LOANS_PATH, LEAVE_PATH, LOANS_PATH]);
+  });
   test('the section route forwards by itself to the loans route: the loans are read', async () => {
     const onward = `if (path === '${SECTION_PATH}') { history.replaceState(null, '', '${LOANS_PATH}'); render(); return; }`;
     await open(shell({ after: onward }));
@@ -667,7 +688,16 @@ describe('the loans list is unavailable, with its reason', () => {
     expect(await reason()).toEqual(unavailable('loans-frame-foreign-origin'));
   });
   test('two-frames-matched: two frames hold a loans document', async () => {
+    // Two frames around the loans page, side by side, each with the page in it.
     await open(shell({ loans: [f.LEGACY_FRAME.repeat(2)] }));
+    expect(await reason()).toEqual(unavailable('two-frames-matched'));
+    await page.close();
+    // Two loans pages side by side in one frame around them.
+    const twice = f.PORTAL_MIDDLE_HTML.replace(
+      '</body>',
+      '<iframe src="/Online/Loan/P060.aspx?copy=2"></iframe></body>',
+    );
+    await open({ middle: () => twice });
     expect(await reason()).toEqual(unavailable('two-frames-matched'));
   });
   test('loans-document-not-ready: the loans document never finishes loading', async () => {
