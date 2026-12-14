@@ -10,8 +10,26 @@ import MaxScraper, {
   MAX_REQUEST_FAILED_ERROR,
   MAX_REQUEST_NOT_SENT_ERROR,
 } from './max';
+import { format } from 'util';
 import * as fetchHelper from '../helpers/fetch';
 import { CompanyTypes } from '../definitions';
+
+// Every debug line of the scraper and of the base class it extends is collected here.
+const mockDebugLines: string[] = [];
+jest.mock('../helpers/debug', () => ({
+  getDebug:
+    (name: string) =>
+    (...args: unknown[]) =>
+      mockDebugLines.push(`${name} ${format(...args)}`),
+}));
+
+function expectNoCredentialsInDebugLines() {
+  expect(mockDebugLines.length).toBeGreaterThan(0);
+  for (const line of mockDebugLines) {
+    expect(line).not.toContain(credentials.username);
+    expect(line).not.toContain(credentials.password);
+  }
+}
 
 const CLIENT_CONTEXT_URL = 'https://onlinelcapi.max.co.il/api/registered/clientcontext';
 const credentials = { username: 'invented-user', password: 'invented-password' };
@@ -24,6 +42,7 @@ const MAINTENANCE_HTML = '<html><body><h1>Service unavailable</h1></body></html>
 type ApiReply = { status: number; contentType?: string; body?: string; token?: string } | Error;
 
 type Scenario = {
+  navigationRetryCount?: number;
   // The document the browser shows after navigating to the client context address.
   bootstrap?: { json?: unknown; html?: string; url?: string };
   navigationStatus?: number;
@@ -33,7 +52,7 @@ type Scenario = {
 };
 
 const clientContext = { ReturnCode: 0, Result: { IsAuthenticated: false, Version: 'V0.0-fixture' } };
-const loginReply = (code: number, status: number, loginCode: number): ApiReply => ({
+const loginReply = (code: unknown, status: unknown, loginCode: unknown): ApiReply => ({
   status: 200,
   contentType: 'application/json; charset=utf-8',
   body: JSON.stringify({ ReturnCode: code, Result: { LoginStatus: status, LoginCode: loginCode } }),
@@ -72,7 +91,11 @@ function setup(scenario: Scenario = {}) {
     // Runs the page function here, against the stubs above.
     evaluate: jest.fn((pageFunction: (arg: unknown) => unknown, arg: unknown) => Promise.resolve(pageFunction(arg))),
   };
-  const scraper = new MaxScraper({ companyId: CompanyTypes.max, startDate: new Date('2026-01-01') });
+  const scraper = new MaxScraper({
+    companyId: CompanyTypes.max,
+    startDate: new Date('2026-01-01'),
+    navigationRetryCount: scenario.navigationRetryCount,
+  });
   Object.defineProperty(scraper, 'page', { value: page });
 
   const requests = () =>
@@ -96,10 +119,14 @@ async function loginError(scenario: Scenario) {
   // Whatever fails, the credentials never appear in what is reported.
   expect(error.message).not.toContain(credentials.username);
   expect(error.message).not.toContain(credentials.password);
+  expectNoCredentialsInDebugLines();
   return { ...context, message: error.message };
 }
 
 describe('Max API login', () => {
+  beforeEach(() => {
+    mockDebugLines.length = 0;
+  });
   afterEach(() => {
     jest.restoreAllMocks();
     delete globals.window;
@@ -133,6 +160,7 @@ describe('Max API login', () => {
     expect(login.headers.Authorization).toBe('Bearer logoff-token');
     expect(login.headers.CID).toBe(logoff.headers.CID);
     expect(login.headers.SID).not.toBe(logoff.headers.SID);
+    expectNoCredentialsInDebugLines();
   });
 
   test('sends no XSRF header when the page has no XSRF cookie', async () => {
@@ -206,6 +234,32 @@ describe('Max API login', () => {
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
+    test('with navigation retries the challenge is named once, not once per retry', async () => {
+      const { message, page } = await loginError({
+        bootstrap: { html: CHALLENGE_HTML },
+        navigationStatus: 403,
+        navigationRetryCount: 2,
+      });
+      expect(page.goto).toHaveBeenCalledTimes(3);
+      expect(message).toBe(
+        `Max login blocked by bot protection (challenge page before login: Failed to navigate to url ${CLIENT_CONTEXT_URL}, status code: 403)`,
+      );
+    });
+
+    test('a challenge that shows only in the markup, and only as the word captcha, is recognised', async () => {
+      const html = '<html><body><script src="/fixture/captcha.js"></script></body></html>';
+      const { message, fetchMock } = await loginError({ bootstrap: { html } });
+      expect(message).toBe('Max login blocked by bot protection (challenge page before login)');
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    test('a return code that is not a number is not echoed', async () => {
+      const { message } = await loginError({
+        bootstrap: { json: { ReturnCode: 'server-text', Result: { IsAuthenticated: false } } },
+      });
+      expect(message).toBe('Max API login bootstrap returned an unexpected response (ReturnCode non-numeric)');
+    });
+
     test('a failed navigation that is not a challenge keeps its own error', async () => {
       const { message } = await loginError({ bootstrap: { html: MAINTENANCE_HTML }, navigationStatus: 503 });
       expect(message).toBe(`Failed to navigate to url ${CLIENT_CONTEXT_URL}, status code: 503`);
@@ -235,11 +289,13 @@ describe('Max API login', () => {
         errorType: 'INVALID_PASSWORD',
         errorMessage: 'Login failed with INVALID_PASSWORD error',
       });
+      expectNoCredentialsInDebugLines();
     });
 
     test('an expired password is the CHANGE_PASSWORD error type', async () => {
       const { scraper } = setup({ login: loginReply(0, 1, 0) });
       await expect(scraper.login(credentials)).resolves.toEqual({ success: false, errorType: 'CHANGE_PASSWORD' });
+      expectNoCredentialsInDebugLines();
     });
 
     test.each([
@@ -261,10 +317,32 @@ describe('Max API login', () => {
       },
     );
 
+    test.each([0, 4, 11])(
+      'an expired password with envelope 1 and LoginCode %i is still CHANGE_PASSWORD',
+      async code => {
+        const { scraper } = setup({ login: loginReply(1, 1, code) });
+        await expect(scraper.login(credentials)).resolves.toEqual({ success: false, errorType: 'CHANGE_PASSWORD' });
+        expectNoCredentialsInDebugLines();
+      },
+    );
+
+    test.each([2, 3, 5])('LoginCode 11 with LoginStatus %i is a rejection, not a wrong password', async status => {
+      const { message } = await loginError({ login: loginReply(0, status, 11) });
+      expect(message).toBe(`Max API login was rejected (ReturnCode 0, LoginStatus ${status}, LoginCode 11)`);
+    });
+
+    test('codes that are not numbers are not echoed', async () => {
+      const { message } = await loginError({ login: loginReply('server-text', { nested: 'server-text' }, null) });
+      expect(message).toBe(
+        'Max API login was rejected (ReturnCode non-numeric, LoginStatus non-numeric, LoginCode non-numeric)',
+      );
+      expect(message).not.toContain('server-text');
+    });
+
     test('a JSON reply without a login result is a rejection', async () => {
       const { message } = await loginError({ login: { status: 200, contentType: 'application/json', body: '{}' } });
       expect(message).toBe(
-        'Max API login was rejected (ReturnCode undefined, LoginStatus undefined, LoginCode undefined)',
+        'Max API login was rejected (ReturnCode non-numeric, LoginStatus non-numeric, LoginCode non-numeric)',
       );
     });
   });
@@ -301,6 +379,12 @@ describe('Max API login', () => {
         login: { status: 200, contentType: 'text/html', body: MAINTENANCE_HTML },
       });
       expect(message).toBe(`${MAX_NON_JSON_ERROR} during login`);
+      expect(message).toBe('Max API login returned a non-JSON response during login');
+    });
+
+    test('a JSON body under a content type that is not JSON is not read as a login result', async () => {
+      const body = JSON.stringify({ ReturnCode: 0, Result: { LoginStatus: 0, LoginCode: 0 } });
+      const { message } = await loginError({ login: { status: 200, contentType: 'text/plain', body } });
       expect(message).toBe('Max API login returned a non-JSON response during login');
     });
 

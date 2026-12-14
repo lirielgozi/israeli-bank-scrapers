@@ -453,6 +453,11 @@ type LoginApiResponse =
 
 type LoginRequestState = { sessionId: string; correlationId: string; version: string; token: string | null };
 
+// A code of Max's is printed only when it is a number: anything else came from the server as it is.
+function printCode(value: unknown) {
+  return typeof value === 'number' ? String(value) : 'non-numeric';
+}
+
 function parseObject(text: string): Record<string, any> | null {
   try {
     const parsed = JSON.parse(text);
@@ -482,6 +487,8 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
     try {
       await super.navigateTo(...args);
     } catch (e) {
+      // A retry of the base class comes back through here: an error already named stays as it is.
+      if (e instanceof Error && e.message.startsWith(MAX_BOT_PROTECTION_ERROR)) throw e;
       if (args[0] === LOGIN_URL) {
         const page = await this.readLoginDocument().catch(() => null);
         if (page && isBotChallenge(page.url, page.text, page.html)) {
@@ -502,7 +509,7 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
       throw new Error(`${MAX_BOOTSTRAP_ERROR} (not JSON)`);
     }
     if (context.ReturnCode !== MaxReturnCode.Success || typeof context.Result?.IsAuthenticated !== 'boolean') {
-      throw new Error(`${MAX_BOOTSTRAP_ERROR} (ReturnCode ${String(context.ReturnCode)})`);
+      throw new Error(`${MAX_BOOTSTRAP_ERROR} (ReturnCode ${printCode(context.ReturnCode)})`);
     }
     return typeof context.Result.Version === 'string' ? context.Result.Version : '';
   }
@@ -572,7 +579,7 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
 
   getLoginOptions(credentials: ScraperSpecificCredentials): LoginOptions {
     let version = '';
-    let loginResult: { code?: number; status?: number; loginCode?: number } | undefined;
+    let loginResult: { code?: unknown; status?: unknown; loginCode?: unknown } | undefined;
     const isSuccess = () =>
       loginResult?.code === MaxReturnCode.Success && loginResult.status === MaxLoginStatus.Success;
     const isPasswordExpired = () => loginResult?.status === MaxLoginStatus.PasswordExpired;
@@ -609,9 +616,9 @@ class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
         if (!isSuccess() && !isPasswordExpired() && !isInvalidPassword()) {
           // The codes are Max's own numbers and say nothing about the user.
           throw new Error(
-            `${MAX_LOGIN_REJECTED_ERROR} (ReturnCode ${String(loginResult.code)}, LoginStatus ${String(
+            `${MAX_LOGIN_REJECTED_ERROR} (ReturnCode ${printCode(loginResult.code)}, LoginStatus ${printCode(
               loginResult.status,
-            )}, LoginCode ${String(loginResult.loginCode)})`,
+            )}, LoginCode ${printCode(loginResult.loginCode)})`,
           );
         }
       },
