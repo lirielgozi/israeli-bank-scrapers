@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import moment, { type Moment } from 'moment';
 import { type Page } from 'puppeteer';
 import { DOLLAR_CURRENCY, EURO_CURRENCY, SHEKEL_CURRENCY } from '../constants';
@@ -423,98 +424,202 @@ async function fetchTransactions(page: Page, options: ScraperOptions) {
   return { allResults, homePageCards, homePageObservedAt };
 }
 
+// Error messages of the login, kept apart so that a caller can tell the failures from each other by
+// their text. An invalid password and a required password change are not errors thrown here: they are
+// returned through the library's own INVALID_PASSWORD and CHANGE_PASSWORD error types.
+export const MAX_BOT_PROTECTION_ERROR = 'Max login blocked by bot protection';
+export const MAX_BOOTSTRAP_ERROR = 'Max API login bootstrap returned an unexpected response';
+export const MAX_REQUEST_FAILED_ERROR = 'Max API login request failed';
+export const MAX_REQUEST_NOT_SENT_ERROR = 'Max API login request got no response';
+export const MAX_NON_JSON_ERROR = 'Max API login returned a non-JSON response';
+export const MAX_LOGIN_REJECTED_ERROR = 'Max API login was rejected';
+
+// How much of a document that is not the expected JSON is read to tell what it is.
+const SNIPPET_LENGTH = 20000;
+
+// The bot manager in front of Max (Radware, with hCaptcha) answers with an HTML page of its own, or
+// sends the browser to one, in place of the document that was asked for.
+const BOT_CHALLENGE_MARKERS = /radware|perfdrive|bot[\s_-]?manager|h-?captcha|captcha/i;
+
+export function isBotChallenge(...texts: Array<string | null | undefined>) {
+  return texts.some(text => !!text && BOT_CHALLENGE_MARKERS.test(text));
+}
+
+type LoginDocument = { url: string; text: string; html: string };
+
+type LoginApiResponse =
+  | { status: number; ok: boolean; token: string | null; contentType: string; body: string; hadXsrfToken: boolean }
+  | { networkError: string };
+
+type LoginRequestState = { sessionId: string; correlationId: string; version: string; token: string | null };
+
+function parseObject(text: string): Record<string, any> | null {
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 type ScraperSpecificCredentials = { username: string; password: string };
 
 class MaxScraper extends BaseScraperWithBrowser<ScraperSpecificCredentials> {
+  private readLoginDocument(): Promise<LoginDocument> {
+    return this.page.evaluate(
+      length => ({
+        url: window.location.href,
+        text: document.querySelector('pre')?.textContent || document.body?.innerText || '',
+        html: (document.documentElement?.outerHTML || '').slice(0, length),
+      }),
+      SNIPPET_LENGTH,
+    );
+  }
+
+  // A challenge that is answered with an error status fails the navigation itself, before the
+  // readiness check, so it is named here.
+  override async navigateTo(...args: Parameters<BaseScraperWithBrowser<ScraperSpecificCredentials>['navigateTo']>) {
+    try {
+      await super.navigateTo(...args);
+    } catch (e) {
+      if (args[0] === LOGIN_URL) {
+        const page = await this.readLoginDocument().catch(() => null);
+        if (page && isBotChallenge(page.url, page.text, page.html)) {
+          throw new Error(`${MAX_BOT_PROTECTION_ERROR} (challenge page before login: ${(e as Error).message})`);
+        }
+      }
+      throw e;
+    }
+  }
+
+  private async readClientVersion() {
+    const page = await this.readLoginDocument();
+    const context = parseObject(page.text);
+    if (!context) {
+      if (isBotChallenge(page.url, page.text, page.html)) {
+        throw new Error(`${MAX_BOT_PROTECTION_ERROR} (challenge page before login)`);
+      }
+      throw new Error(`${MAX_BOOTSTRAP_ERROR} (not JSON)`);
+    }
+    if (context.ReturnCode !== MaxReturnCode.Success || typeof context.Result?.IsAuthenticated !== 'boolean') {
+      throw new Error(`${MAX_BOOTSTRAP_ERROR} (ReturnCode ${String(context.ReturnCode)})`);
+    }
+    return typeof context.Result.Version === 'string' ? context.Result.Version : '';
+  }
+
+  // One POST to Max's login API, sent from inside the page so that it carries the page's cookies.
+  // Nothing of the response body goes into an error message or a log.
+  private async postLoginApi(path: 'logoff' | 'login', body: Record<string, unknown>, state: LoginRequestState) {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      SID: state.sessionId,
+      CID: state.correlationId,
+      URF: '',
+      CAV: state.version,
+    };
+    if (state.token) headers.Authorization = `Bearer ${state.token}`;
+    const response: LoginApiResponse = await this.page.evaluate(
+      async request => {
+        const requestHeaders = { ...request.headers };
+        const xsrf = document.cookie.split('; ').find(cookie => cookie.startsWith('OnlineLC-XSRF-TOKEN='));
+        if (xsrf) requestHeaders['X-OnlineLC-XSRF-TOKEN'] = xsrf.slice('OnlineLC-XSRF-TOKEN='.length);
+        try {
+          const result = await fetch(request.url, {
+            method: 'POST',
+            credentials: 'include',
+            redirect: 'error',
+            headers: requestHeaders,
+            body: JSON.stringify(request.body),
+          });
+          const contentType = result.headers.get('Content-Type') || '';
+          const text = await result.text();
+          return {
+            status: result.status,
+            ok: result.ok,
+            token: result.headers.get('Token'),
+            contentType,
+            body: contentType.includes('application/json') ? text : text.slice(0, request.snippetLength),
+            hadXsrfToken: !!xsrf,
+          };
+        } catch (e) {
+          return { networkError: e instanceof Error ? e.message : String(e) };
+        }
+      },
+      { url: `${BASE_API_ACTIONS_URL}/api/login/${path}`, headers, body, snippetLength: SNIPPET_LENGTH },
+    );
+
+    if ('networkError' in response) {
+      throw new Error(`${MAX_REQUEST_NOT_SENT_ERROR} during ${path} (${response.networkError})`);
+    }
+    if (!response.ok) {
+      debug(`${path} request failed with status ${response.status}, xsrf token sent: ${response.hadXsrfToken}`);
+      if (isBotChallenge(response.body)) {
+        throw new Error(`${MAX_BOT_PROTECTION_ERROR} (HTTP ${response.status} during ${path})`);
+      }
+      throw new Error(`${MAX_REQUEST_FAILED_ERROR} (${response.status}) during ${path}`);
+    }
+    state.token = response.token;
+    if (response.status === 204) return null;
+    const parsed = response.contentType.includes('application/json') ? parseObject(response.body) : null;
+    if (!parsed) {
+      if (isBotChallenge(response.body)) {
+        throw new Error(`${MAX_BOT_PROTECTION_ERROR} (challenge response during ${path})`);
+      }
+      throw new Error(`${MAX_NON_JSON_ERROR} during ${path}`);
+    }
+    return parsed;
+  }
+
   getLoginOptions(credentials: ScraperSpecificCredentials): LoginOptions {
     let version = '';
-    let loginResult: { code: number; status?: number; loginCode?: number } | undefined;
+    let loginResult: { code?: number; status?: number; loginCode?: number } | undefined;
+    const isSuccess = () =>
+      loginResult?.code === MaxReturnCode.Success && loginResult.status === MaxLoginStatus.Success;
+    const isPasswordExpired = () => loginResult?.status === MaxLoginStatus.PasswordExpired;
+    const isInvalidPassword = () =>
+      loginResult?.code === MaxReturnCode.Success &&
+      loginResult.status === MaxLoginStatus.Failed &&
+      loginResult.loginCode === MaxLoginCode.InvalidDetails;
     return {
       loginUrl: LOGIN_URL,
       fields: [],
       checkReadiness: async () => {
-        const context = await this.page.evaluate(() => {
-          try {
-            const body = JSON.parse(document.querySelector('pre')?.textContent || document.body.innerText);
-            return {
-              code: body.ReturnCode,
-              authenticated: body.Result?.IsAuthenticated,
-              version: body.Result?.Version,
-            };
-          } catch {
-            return null;
-          }
-        });
-        if (context?.code !== MaxReturnCode.Success || typeof context.authenticated !== 'boolean') {
-          throw new Error('Max API login bootstrap is unavailable or blocked');
-        }
-        version = context.version || '';
+        version = await this.readClientVersion();
       },
       submitButtonSelector: async () => {
-        loginResult = await this.page.evaluate(
-          async ({ baseUrl, credentials, version }) => {
-            let token: string | null = null;
-            let sessionId = crypto.randomUUID();
-            const correlationId = crypto.randomUUID();
-            async function post(path: string, body: Record<string, unknown>) {
-              const headers: Record<string, string> = {
-                'Content-Type': 'application/json',
-                SID: sessionId,
-                CID: correlationId,
-                URF: '',
-                CAV: version,
-              };
-              const xsrf = document.cookie.split('; ').find(cookie => cookie.startsWith('OnlineLC-XSRF-TOKEN='));
-              if (xsrf) headers['X-OnlineLC-XSRF-TOKEN'] = xsrf.slice('OnlineLC-XSRF-TOKEN='.length);
-              if (token) headers.Authorization = `Bearer ${token}`;
-              const response = await fetch(`${baseUrl}/api/login/${path}`, {
-                method: 'POST',
-                credentials: 'include',
-                redirect: 'error',
-                headers,
-                body: JSON.stringify(body),
-              });
-              if (!response.ok) throw new Error(`Max API login request failed (${response.status})`);
-              token = response.headers.get('Token');
-              if (response.status === 204) return null;
-              if (!response.headers.get('Content-Type')?.includes('application/json')) {
-                throw new Error('Max API login returned a non-JSON response or challenge');
-              }
-              return response.json();
-            }
-            await post('logoff', { logoff: true });
-            sessionId = crypto.randomUUID();
-            const response = await post('login', {
-              username: credentials.username,
-              password: credentials.password,
-              id: null,
-            });
-            return {
-              code: response.ReturnCode,
-              status: response.Result?.LoginStatus,
-              loginCode: response.Result?.LoginCode,
-            };
-          },
-          { baseUrl: BASE_API_ACTIONS_URL, credentials, version },
+        const state: LoginRequestState = {
+          sessionId: randomUUID(),
+          correlationId: randomUUID(),
+          version,
+          token: null,
+        };
+        await this.postLoginApi('logoff', { logoff: true }, state);
+        state.sessionId = randomUUID();
+        const response = await this.postLoginApi(
+          'login',
+          { username: credentials.username, password: credentials.password, id: null },
+          state,
         );
+        if (!response) throw new Error(`${MAX_NON_JSON_ERROR} during login`);
+        loginResult = {
+          code: response.ReturnCode,
+          status: response.Result?.LoginStatus,
+          loginCode: response.Result?.LoginCode,
+        };
+        if (!isSuccess() && !isPasswordExpired() && !isInvalidPassword()) {
+          // The codes are Max's own numbers and say nothing about the user.
+          throw new Error(
+            `${MAX_LOGIN_REJECTED_ERROR} (ReturnCode ${String(loginResult.code)}, LoginStatus ${String(
+              loginResult.status,
+            )}, LoginCode ${String(loginResult.loginCode)})`,
+          );
+        }
       },
       postAction: async () => {},
       possibleResults: {
-        [LoginResults.Success]: [
-          () =>
-            Promise.resolve(
-              loginResult?.code === MaxReturnCode.Success && loginResult.status === MaxLoginStatus.Success,
-            ),
-        ],
-        [LoginResults.ChangePassword]: [() => Promise.resolve(loginResult?.status === MaxLoginStatus.PasswordExpired)],
-        [LoginResults.InvalidPassword]: [
-          () =>
-            Promise.resolve(
-              loginResult?.code === MaxReturnCode.Success &&
-                loginResult.status === MaxLoginStatus.Failed &&
-                loginResult.loginCode === MaxLoginCode.InvalidDetails,
-            ),
-        ],
+        [LoginResults.Success]: [() => Promise.resolve(isSuccess())],
+        [LoginResults.ChangePassword]: [() => Promise.resolve(isPasswordExpired())],
+        [LoginResults.InvalidPassword]: [() => Promise.resolve(isInvalidPassword())],
       },
       waitUntil: 'domcontentloaded',
     };
